@@ -130,12 +130,27 @@ set -euo pipefail
 source "$TEST_SCRIPT"
 MAIN_DOMAIN=example.test
 project_exists() { return 1; }
-cmd_create_app api --repo git@github.com:owner/newapp.git --start 'node app.js' --port 3000 --dry-run "$@"
+cmd_create_app --repo "${TEST_CREATE_REPO:-git@github.com:owner/newapp.git}" --start 'node app.js' --port 3000 --dry-run "$@"
 EOF
 invoke ok 'private create dry run accepts a dedicated identity and known hosts' bash "$WORK/create-driver" --identity "$WORK/key" --known-hosts "$WORK/known_hosts"
 [[ ! -s "$TEST_TRACE" ]]
+grep -Fq 'server_name newapp.example.test;' "$WORK/output"
 if grep -q 'FAKE-PRIVATE-KEY-CONTENT' "$WORK/output"; then exit 1; fi
 invoke fail 'missing verified host file is rejected before provisioning' bash "$WORK/create-driver" --identity "$WORK/key" --known-hosts "$WORK/missing"
+[[ ! -s "$TEST_TRACE" ]]
+invoke fail 'application repository name must also be a valid subdomain' env TEST_CREATE_REPO=git@github.com:owner/bad_name.git bash "$WORK/create-driver"
+[[ ! -s "$TEST_TRACE" ]]
+cat > "$WORK/static-create-driver" <<'EOF'
+set -euo pipefail
+source "$TEST_SCRIPT"
+MAIN_DOMAIN=example.test
+project_exists() { return 1; }
+cmd_create_static --repo "${TEST_CREATE_REPO:-https://github.com/owner/newstatic.git}" --dry-run "$@"
+EOF
+invoke ok 'static create derives the subdomain from its repository' bash "$WORK/static-create-driver"
+[[ ! -s "$TEST_TRACE" ]]
+grep -Fq 'server_name newstatic.example.test;' "$WORK/output"
+invoke fail 'static repository name must also be a valid subdomain' env TEST_CREATE_REPO=https://github.com/owner/bad_name.git bash "$WORK/static-create-driver"
 [[ ! -s "$TEST_TRACE" ]]
 cat > "$WORK/legacy-driver" <<'EOF'
 set -euo pipefail
