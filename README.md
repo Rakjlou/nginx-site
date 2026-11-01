@@ -8,6 +8,7 @@ A Bash script to manage nginx-based websites with dedicated system users, automa
 - **Git-Based Deployments**: All projects are deployed from Git repositories
 - **Automatic SSL**: Integrated certbot for automatic HTTPS setup
 - **Systemd Integration**: Application sites get automatic systemd service management
+- **Application Lifecycle**: Optional project manifests provide install, update, check, status, and multi-service management
 - **Isolated Users**: Each project runs under its own system user
 - **Clean Structure**: Organized directory layout for configs, logs, and site files
 
@@ -18,6 +19,7 @@ Before using nginx-site, ensure these tools are installed on your system:
 - `nginx` - Web server
 - `git` - Version control for deployments
 - `certbot` - SSL certificate management
+- `jq` - JSON manifest parsing (required only for managed applications)
 
 **Installation example (Debian/Ubuntu):**
 ```bash
@@ -285,6 +287,68 @@ API_KEY=your-secret-key
 
 ## Deployment Workflow
 
+### Managed applications (nginx-site 1.1)
+
+A repository can opt in by committing `nginx-site.json`:
+
+```json
+{
+  "version": 1,
+  "script": "deploy/manage.sh",
+  "hooks": {
+    "install": "root",
+    "update": "root",
+    "check": "project",
+    "status": "project"
+  },
+  "units": ["myapp.service", "myapp-worker.service", "myapp-cleanup.timer"]
+}
+```
+
+The script is a Bash entry point invoked with one argument: `install`, `update`, `check`, or `status`. Install/update/check are required; the additional status hook is optional. Each hook explicitly chooses the root or project execution account. The manifest is parsed as data with jq and is never sourced. Hook paths must stay inside the repository, including after symlink resolution.
+
+```bash
+sudo nginx-site install myapp --dry-run
+sudo nginx-site install myapp
+sudo nginx-site start myapp
+sudo nginx-site check myapp
+sudo nginx-site status myapp
+sudo nginx-site logs myapp --follow
+sudo nginx-site update myapp
+sudo nginx-site stop myapp
+```
+
+- **nginx-site** owns the Unix user, Git checkout, Nginx/HTTPS, lifecycle locking and calls to systemd. Start/stop/restart/status cover all declared units. Logs include those units and the matching service for a declared timer.
+- **The project hook** owns dependencies, application configuration, unit files and readiness checks. Installation/update must be idempotent and preserve data and secrets. Hooks install files but leave service start/stop and `systemctl daemon-reload` to nginx-site.
+- **systemd** owns process supervision and dependencies. Declare only units owned by this application; shared infrastructure such as nginx or tailscaled should be dependencies, not managed application units.
+
+Hooks run in the checkout directory with `NGINX_SITE_PROJECT`, `NGINX_SITE_HOME` and `NGINX_SITE_ROOT` set. New application sites also get public metadata at `/home/<project>/config/nginx-site.json` containing `project`, `domain` and `port`. The environment file is not sourced by nginx-site or injected into hooks; recipes can handle secrets in their native format. Root hooks execute trusted repository code: review them before installation/update.
+
+`install` requires all application units to be stopped, runs its recipe and reloads systemd. An application volume that is still mounted also counts as running. `start` validates Nginx, enables/starts the declared units, runs the application check, then reloads Nginx. A failed start/check stops the application's units.
+
+`update` refuses local changes and non-fast-forward Git histories. It fetches before stopping anything, stops the old units, fast-forwards the checkout, loads the new manifest and runs the update recipe. It disables removed units and restarts/checks the new ones only if the application was previously running. A stopped application stays stopped. Failure after shutdown leaves it stopped and returns an error. The checkout or dependencies may already have changed: this version provides **no transactional or database rollback**. Repair the cause and rerun; it never resets or discards local work automatically.
+
+Mutating commands are serialized per project with `flock` (util-linux). `--dry-run` prints operations without executing hooks, fetching Git or changing services. It describes the current manifest, not an upstream revision that has not been fetched.
+
+For private Git repositories, `create` can configure access after creating the Unix user and before cloning:
+
+```bash
+sudo nginx-site create app api \
+  --repo git@github.com:owner/myapp.git \
+  --identity /root/.ssh/myapp-deploy-key \
+  --known-hosts /root/.ssh/known_hosts \
+  --start "/usr/bin/node /home/myapp/site/server.js" \
+  --port 3000
+```
+
+Use a dedicated read-only deploy key authorized on the repository and an already-verified known-hosts file. The tool copies them into the new account's `.ssh` directory, selects the key explicitly and requires strict host checking. Credentials never enter the Git URL. The same key remains available for updates.
+
+New application Nginx configurations include `/home/<project>/config/nginx.d/*.conf` inside their server block. Recipes can install snippets there. Nginx forwards the direct client's IP; with a load balancer/CDN, configure trusted real-IP handling first. Existing configurations are not rewritten by an upgrade: add the include and public metadata explicitly when adopting a manifest for an older site.
+
+Sites without a manifest retain their existing behavior and do not need jq. `remove` remains available for legacy sites. Removal of managed applications is refused until an application-specific uninstall contract exists, because their homes may contain mounted remote storage.
+
+### Legacy repositories without a manifest
+
 1. **Initial Setup:**
    ```bash
    sudo nginx-site create app example.com --repo {url} --start "{command}"
@@ -337,8 +401,7 @@ sudo journalctl -u {project}.service -f
 - SSL certificates (via certbot)
 
 ### What nginx-site Does NOT Handle:
-- Application dependencies (npm install, pip install, etc.)
-- Build processes (npm run build, etc.)
+- Application dependencies and builds directly (managed applications delegate them to project hooks)
 - Dependency validation (checking if nginx/git/certbot are installed)
 - Input validation (port conflicts, existing users, domain conflicts)
 - Database setup
@@ -411,10 +474,12 @@ ls -la /home/{project}
 
 ## Contributing
 
+Run `bash -n nginx-site` and `bash test/lifecycle.sh` on Linux with jq, Git and util-linux installed. The tests use temporary repositories and fake system commands; they do not provision sites or change real services.
+
 This is a simple, opinionated tool. When contributing:
 
 - Follow KISS and DRY principles
-- Maintain pure Bash (no additional dependencies)
+- Keep orchestration in Bash; use jq for declarative manifests rather than maintaining a custom parser
 - Keep the code self-documenting
 - Don't over-engineer solutions
 
@@ -431,6 +496,5 @@ These features are intentionally not included to keep the tool simple:
 - Migration from existing configurations
 - SSL certificate revocation on remove
 - Multiple domains per project
-- Custom nginx includes or complex configuration
-- Application dependency management
-- Build process automation
+- Complex nginx configuration beyond project includes
+- Direct application dependency/build management (delegated to project hooks)

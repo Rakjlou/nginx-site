@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # nginx-site - Manage nginx-based websites with dedicated system users
-# Version: 1.0.0
+# Version: 1.1.0
 
 set -euo pipefail
 
@@ -12,6 +12,9 @@ CONFIG_FILE="/etc/nginx-site.conf"
 PORT_RANGE_START=3000
 PORT_RANGE_END=4000
 DRY_RUN=false
+PROJECTS_DIR="/home"
+CLONE_IDENTITY=""
+CLONE_KNOWN_HOSTS=""
 
 # Main domain for subdomains - loaded from config file or environment variable
 # All created sites will be subdomains of this domain
@@ -76,6 +79,179 @@ extract_project_name() {
     local repo_url="$1"
     # Remove .git suffix and extract last path component
     basename "$repo_url" .git
+}
+
+validate_project_name() {
+    [[ "$1" =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || {
+        print_error "Invalid project name: use a Linux account name (letters, digits, _ or -)"
+        return 1
+    }
+}
+
+validate_clone_access() {
+    if [[ -n "$CLONE_IDENTITY" || -n "$CLONE_KNOWN_HOSTS" ]]; then
+        [[ -f "$CLONE_IDENTITY" && -f "$CLONE_KNOWN_HOSTS" ]] || {
+            print_error "--identity and --known-hosts must both name existing files"
+            return 1
+        }
+    fi
+}
+
+validate_site_address() {
+    [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ && "$MAIN_DOMAIN" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]+$ ]] || {
+        print_error "Use a DNS subdomain label and a valid main domain"; return 1;
+    }
+}
+
+# A manifest is data, never sourced as shell code. Legacy sites need no jq.
+has_app_manifest() {
+    [[ -f "$PROJECTS_DIR/$1/site/nginx-site.json" ]]
+}
+
+load_app_manifest() {
+    local project="$1" site="$PROJECTS_DIR/$1/site" file script unit
+    file="$site/nginx-site.json"
+    command -v jq >/dev/null || { print_error "Install jq to use application manifests"; return 1; }
+    jq -se 'length == 1 and (.[0] |
+      type == "object" and .version == 1 and
+      (.script | type == "string" and length > 0) and
+      (.units | type == "array" and length > 0 and length == (unique | length) and all(.[]; type == "string")) and
+      (.hooks | type == "object" and
+        (keys - ["install", "update", "check", "status"] | length == 0) and
+        all(.[]; . == "root" or . == "project")) and
+      (.hooks | has("install") and has("update") and has("check")))
+    ' "$file" >/dev/null || { print_error "Invalid version 1 application manifest: $file"; return 1; }
+    script=$(jq -r .script "$file")
+    [[ "$script" =~ ^[a-zA-Z0-9_./-]+$ && "$script" != /* && "/$script/" != */../* && "/$script/" != */./* ]] || {
+        print_error "Manifest script must be a relative repository path"; return 1;
+    }
+    APP_SCRIPT=$(realpath -e -- "$site/$script") || return 1
+    [[ "$APP_SCRIPT" == "$(realpath -e -- "$site")/"* && -f "$APP_SCRIPT" ]] || {
+        print_error "Manifest script escapes the repository"; return 1;
+    }
+    mapfile -t APP_UNITS < <(jq -r '.units[]' "$file")
+    for unit in "${APP_UNITS[@]}"; do
+        [[ "$unit" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*\.(service|timer|mount|target)$ ]] || {
+            print_error "Invalid systemd unit: $unit"; return 1;
+        }
+    done
+}
+
+run_app_hook() {
+    local project="$1" hook="$2" context home="$PROJECTS_DIR/$1"
+    context=$(jq -r --arg hook "$hook" '.hooks[$hook] // empty' "$home/site/nginx-site.json")
+    [[ -n "$context" ]] || return 0
+    local -a command=(env "NGINX_SITE_PROJECT=$project" "NGINX_SITE_HOME=$home" "NGINX_SITE_ROOT=$home/site" bash "$APP_SCRIPT" "$hook")
+    if [[ "$context" == "project" ]]; then
+        command=(sudo -u "$project" -H "${command[@]}")
+    fi
+    print_info "Running $hook as $context"
+    (cd "$home/site" && run_cmd "${command[@]}")
+}
+
+start_app_units() {
+    local project="$1"
+    run_cmd nginx -t
+    run_cmd systemctl enable "${APP_UNITS[@]}"
+    if ! run_cmd systemctl start "${APP_UNITS[@]}"; then
+        print_error "An application unit failed to start; stopping the application"
+        run_cmd systemctl stop "${APP_UNITS[@]}"
+        return 1
+    fi
+    if ! run_app_hook "$project" check; then
+        print_error "Application check failed; stopping its units"
+        run_cmd systemctl stop "${APP_UNITS[@]}"
+        return 1
+    fi
+    run_cmd systemctl reload nginx
+}
+
+cmd_app() {
+    local action="$1" project="" follow=false arg home unit result=0
+    shift
+    for arg in "$@"; do
+        case "$arg" in
+            --dry-run) DRY_RUN=true ;;
+            --follow) [[ "$action" == logs ]] || return 1; follow=true ;;
+            -*) print_error "Unknown option: $arg"; return 1 ;;
+            *) [[ -z "$project" ]] || { print_error "Too many arguments"; return 1; }; project="$arg" ;;
+        esac
+    done
+    [[ -n "$project" ]] || { print_error "Usage: nginx-site $action <project> [--dry-run]"; return 1; }
+    validate_project_name "$project"
+    project_exists "$project" || { print_error "Project does not exist: $project"; return 1; }
+    load_app_manifest "$project"
+    home="$PROJECTS_DIR/$project"
+    if [[ "$DRY_RUN" != true && "$action" =~ ^(install|update|start|stop|restart)$ ]]; then
+        # Serialize mutations, including Git updates, for each application.
+        exec {app_lock}>"$home/config/manage.lock"
+        flock -n "$app_lock" || { print_error "Another management command is running"; return 1; }
+    fi
+    case "$action" in
+        install)
+            if [[ "$DRY_RUN" != true ]]; then
+                for unit in "${APP_UNITS[@]}"; do
+                    if systemctl is-active --quiet "$unit"; then
+                        print_error "Stop the application before install, or use update for a running application"
+                        return 1
+                    fi
+                done
+            fi
+            run_app_hook "$project" install
+            run_cmd systemctl daemon-reload
+            print_success "Application installed. Use nginx-site start $project to start it."
+            ;;
+        check) run_app_hook "$project" check ;;
+        start|restart)
+            if [[ "$action" == restart ]]; then run_cmd systemctl stop "${APP_UNITS[@]}"; fi
+            start_app_units "$project"
+            ;;
+        stop) run_cmd systemctl stop "${APP_UNITS[@]}" ;;
+        status)
+            run_cmd systemctl status "${APP_UNITS[@]}" --no-pager || result=1
+            run_app_hook "$project" status || result=1
+            return "$result"
+            ;;
+        logs)
+            local -a log_args=(--no-pager -n 100)
+            for unit in "${APP_UNITS[@]}"; do
+                log_args+=(-u "$unit")
+                # systemd timers default to a service with the same name.
+                if [[ "$unit" == *.timer ]]; then log_args+=(-u "${unit%.timer}.service"); fi
+            done
+            if [[ "$follow" == true ]]; then log_args+=(--follow); fi
+            run_cmd journalctl "${log_args[@]}"
+            ;;
+        update)
+            local site="$home/site" upstream active=false
+            local -a old_units=("${APP_UNITS[@]}")
+            [[ -z "$(sudo -u "$project" -H git -C "$site" status --porcelain)" ]] || {
+                print_error "Working tree is dirty; refusing to overwrite local changes"; return 1;
+            }
+            upstream=$(sudo -u "$project" -H git -C "$site" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}') || return 1
+            run_cmd sudo -u "$project" -H git -C "$site" fetch --prune
+            if [[ "$DRY_RUN" != true ]]; then
+                sudo -u "$project" -H git -C "$site" merge-base --is-ancestor HEAD "$upstream" || {
+                    print_error "Update is not a fast-forward; resolve the Git history first"; return 1;
+                }
+            fi
+            for unit in "${old_units[@]}"; do
+                if systemctl is-active --quiet "$unit"; then active=true; fi
+            done
+            print_info "Update failures leave application units stopped; configuration and data are preserved"
+            run_cmd systemctl stop "${old_units[@]}"
+            run_cmd sudo -u "$project" -H git -C "$site" merge --ff-only "$upstream"
+            # A newer revision may change hooks and its set of units.
+            load_app_manifest "$project"
+            run_app_hook "$project" update
+            run_cmd systemctl daemon-reload
+            for unit in "${old_units[@]}"; do
+                if [[ " ${APP_UNITS[*]} " != *" $unit "* ]]; then run_cmd systemctl disable "$unit"; fi
+            done
+            if [[ "$active" == true ]]; then start_app_units "$project"; fi
+            print_success "Application updated (previous running/stopped state preserved)"
+            ;;
+    esac
 }
 
 # Check if user exists
@@ -148,11 +324,13 @@ server {
     listen [::]:80;
     server_name ${domain};
 
+    include /home/${project}/config/nginx.d/*.conf;
+
     location / {
         proxy_pass http://127.0.0.1:${port};
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For \$remote_addr;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header X-Forwarded-Host \$host;
         proxy_buffering off;
@@ -203,7 +381,7 @@ create_directory_structure() {
 
     print_info "Creating directory structure at ${home_dir}"
 
-    run_cmd mkdir -p "${home_dir}"/{config,site,logs}
+    run_cmd mkdir -p "${home_dir}"/{config/nginx.d,site,logs}
     run_cmd chown -R "${project}:${project}" "${home_dir}"
     run_cmd chmod 755 "${home_dir}"
 }
@@ -216,12 +394,27 @@ clone_repository() {
 
     print_info "Cloning repository: ${repo_url}"
 
+    if [[ -n "$CLONE_IDENTITY" ]]; then
+        local ssh_dir="/home/$project/.ssh"
+        run_cmd install -d -m 0700 -o "$project" -g "$project" "$ssh_dir"
+        run_cmd install -m 0600 -o "$project" -g "$project" -- "$CLONE_IDENTITY" "$ssh_dir/id_ed25519"
+        run_cmd install -m 0600 -o "$project" -g "$project" -- "$CLONE_KNOWN_HOSTS" "$ssh_dir/known_hosts"
+        # Pin the chosen identity; the source key may use any supported key type.
+        if [[ "$DRY_RUN" == true ]]; then
+            print_dry_run "Write SSH config with the supplied identity and strict host checking"
+        else
+            printf 'Host *\n  IdentityFile %s\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' "$ssh_dir/id_ed25519" > "$ssh_dir/config"
+            chown "$project:$project" "$ssh_dir/config"
+            chmod 600 "$ssh_dir/config"
+        fi
+    fi
+
     # Remove site directory if it exists and is empty
     if [[ -d "$site_dir" ]] && [[ "$DRY_RUN" == "false" ]]; then
         rmdir "$site_dir" 2>/dev/null || true
     fi
 
-    run_cmd sudo -u "$project" git clone "$repo_url" "$site_dir"
+    run_cmd sudo -u "$project" -H git clone -- "$repo_url" "$site_dir"
 }
 
 # Display summary after creation
@@ -277,6 +470,14 @@ cmd_create_static() {
                 DRY_RUN=true
                 shift
                 ;;
+            --identity)
+                CLONE_IDENTITY="$2"
+                shift 2
+                ;;
+            --known-hosts)
+                CLONE_KNOWN_HOSTS="$2"
+                shift 2
+                ;;
             *)
                 if [[ -z "$subdomain" ]]; then
                     subdomain="$1"
@@ -303,12 +504,15 @@ cmd_create_static() {
 
     # Construct full domain
     local domain="${subdomain}.${MAIN_DOMAIN}"
+    validate_site_address "$subdomain"
 
     # Extract project name
     local project
     project=$(extract_project_name "$repo_url")
 
     print_info "Creating static site: ${domain}"
+    validate_project_name "$project"
+    validate_clone_access
     print_info "Project name: ${project}"
 
     # Check if project already exists
@@ -399,6 +603,14 @@ cmd_create_app() {
                 port="$2"
                 shift 2
                 ;;
+            --identity)
+                CLONE_IDENTITY="$2"
+                shift 2
+                ;;
+            --known-hosts)
+                CLONE_KNOWN_HOSTS="$2"
+                shift 2
+                ;;
             --start)
                 start_command="$2"
                 shift 2
@@ -450,6 +662,10 @@ cmd_create_app() {
     project=$(extract_project_name "$repo_url")
 
     print_info "Creating application site: ${domain}"
+    validate_project_name "$project"
+    validate_clone_access
+    validate_site_address "$subdomain"
+    [[ "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ]] || { print_error "Invalid application port"; return 1; }
     print_info "Project name: ${project}"
 
     # Check if project already exists
@@ -558,6 +774,15 @@ EOF
 
     # Display summary
     display_creation_summary "$project" "app" "$domain"
+
+    if [[ "$DRY_RUN" == true ]]; then
+        print_dry_run "Write public project metadata (domain and port) for application hooks"
+    else
+        # Values are validated before use; metadata contains no credentials.
+        printf '{"project":"%s","domain":"%s","port":%s}\n' "$project" "$domain" "$port" > "/home/$project/config/nginx-site.json"
+        chown "root:$project" "/home/$project/config/nginx-site.json"
+        chmod 640 "/home/$project/config/nginx-site.json"
+    fi
 }
 
 # ============================================================================
@@ -1049,12 +1274,17 @@ main() {
         echo "  nginx-site stop <project> [--dry-run]"
         echo "  nginx-site restart <project> [--dry-run]"
         echo "  nginx-site status <project>"
+        echo "  nginx-site install <project> [--dry-run]"
+        echo "  nginx-site update <project> [--dry-run]"
+        echo "  nginx-site check <project> [--dry-run]"
+        echo "  nginx-site logs <project> [--follow] [--dry-run]"
         echo "  nginx-site list"
         echo "  nginx-site remove <project> [--dry-run]"
         echo "  nginx-site config <project>"
         echo ""
         echo "Options:"
         echo "  --dry-run    Show what would be done without executing"
+        echo "  --identity <key> --known-hosts <file>  Private Git access during create"
         echo ""
         if [[ -z "$MAIN_DOMAIN" ]]; then
             echo "NOTE: Run 'nginx-site setup <domain>' first to configure your main domain"
@@ -1064,6 +1294,38 @@ main() {
 
     local command="$1"
     shift
+
+    case "$command" in
+        install|update|check|logs)
+            cmd_app "$command" "$@"
+            return
+            ;;
+        start|stop|restart|status)
+            local project_arg="" arg
+            for arg in "$@"; do
+                if [[ "$arg" != -* ]]; then project_arg="$arg"; break; fi
+            done
+            if [[ -n "$project_arg" ]]; then
+                if has_app_manifest "$project_arg"; then
+                    cmd_app "$command" "$@"
+                    return
+                fi
+            fi
+            ;;
+        remove)
+            # Legacy remove recursively deletes the home directory. Managed apps
+            # can own remote mounts and need an explicit future uninstall recipe.
+            local arg
+            for arg in "$@"; do
+                if [[ "$arg" != -* ]]; then
+                    if has_app_manifest "$arg"; then
+                        print_error "Managed apps need an application-specific uninstall; stop the app instead"
+                        return 1
+                    fi
+                fi
+            done
+            ;;
+    esac
 
     case "$command" in
         setup)
@@ -1120,4 +1382,6 @@ main() {
 }
 
 # Run main function
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
