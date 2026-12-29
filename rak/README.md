@@ -2,7 +2,7 @@
 
 Deploys and supervises the apps of one Debian server. `rak` replaces the `nginx-site` script and shares nothing with it.
 
-**Status:** `rak` deploys an app from git, goes back if it fails, and can follow a branch. Never used on a real server yet. Not supported yet: several services on one domain, redirections.
+**Status:** `rak` deploys an app from git, goes back if it fails, and can deploy each new version tag. Never used on a real server yet. Not supported yet: several services on one domain, redirections.
 
 ## Principle
 
@@ -28,9 +28,9 @@ Keep this path: the automatic updates use it. Install the new file over the old 
 ```bash
 sudo rak create blog --repo https://github.com/me/blog.git --domain blog.example.com
 sudo rak key blog                # deploy key for a private repository
-sudo rak deploy blog             # last commit of the branch; --ref for another one
+sudo rak deploy blog             # highest version tag; --ref for another tag, branch or commit
 sudo rak rollback blog           # previous release
-sudo rak set blog auto_update=true  # deploy each new commit of the branch
+sudo rak set blog auto_update=true  # deploy each new version tag
 sudo rak run blog -- ./bin/import --all  # one command, as the app
 sudo rak plan [app]              # what apply would change
 sudo rak apply [app]             # correct the difference
@@ -102,7 +102,7 @@ sudo rak create blog --repo https://github.com/me/blog.git --domain blog.example
 sudo cp -R /old/place/data/. /srv/apps/blog/data/
 sudo chown -R app-blog:app-blog /srv/apps/blog/data
 sudoedit /etc/rak/apps/blog.env
-sudo rak deploy blog
+sudo rak deploy blog   # or --ref main, without a version tag yet
 ```
 
 The app finds these files in `DATA_DIR`. A directory listed in `persist` keeps its path: `persist = ["var/files"]` reads `/srv/apps/<app>/data/var/files`. For SQLite, copy the `-wal` file along with the database.
@@ -113,15 +113,29 @@ The app finds these files in `DATA_DIR`. A directory listed in `persist` keeps i
 
 nginx refuses a request larger than `max_upload` (100M by default) with an error 413. It writes a large request to the disk before passing it to the app: allow for that space.
 
+## Versions
+
+A version is a tag such as `v1.2.3` or `1.2.3`, on the branch of the app (`main` by default). Pre-releases such as `v1.3.0-rc.1` are only deployed when named with `--ref`.
+
+`rak deploy` deploys the highest version. Without any, it stops: push a tag, or deploy the branch itself with `--ref main`. It also stops when the current release, deployed with `--ref`, already contains that version, because this would go back.
+
 ## Automatic updates
 
-With `auto_update=true`, a systemd timer looks at the branch every two minutes, without any webhook or open port, and deploys its last commit like `rak deploy`. The first deployment stays manual, and a stopped app is not updated.
+With `auto_update=true`, pushing a higher version is enough to deploy it:
 
-- A commit that fails is refused once, the previous release stays online, and `rak status` says why. It is tried again only with `rak deploy`; otherwise `rak` waits for another commit.
-- After `rak rollback` or `rak deploy --ref`, the app stays there until another commit is pushed.
+```bash
+git tag v1.2.3 && git push origin v1.2.3
+```
+
+A systemd timer looks at the repository every two minutes, without any webhook or open port. The first deployment stays manual, and a stopped app is not updated.
+
+- Pushing commits without a tag deploys nothing. If several versions are new, only the highest is deployed.
+- A tag outside the branch is ignored until it is merged; `rak status` shows it.
+- A version that fails is refused once, the previous release stays online, and `rak status` says why. Push a higher version, or try again with `rak deploy`.
+- After `rak rollback` or `rak deploy --ref`, the app stays there until a version above all the existing ones is pushed. Moving a tag deploys nothing.
 - When the repository cannot be read or the disk is too full, the next pass tries again.
 
-Anyone who can push to the branch can change what the app runs, with the rights of that app only. While an update runs, other commands are refused. `sudo systemctl stop rak-update` interrupts it, `journalctl -u rak-update` shows what it did.
+Anyone who can push a tag and its commit to the branch can change what the app runs, with the rights of that app only. While an update runs, other commands are refused. `sudo systemctl stop rak-update` interrupts it, `journalctl -u rak-update` shows what it did.
 
 ## Files
 
@@ -130,7 +144,7 @@ Anyone who can push to the branch can change what the app runs, with the rights 
 | `/etc/rak/apps/<app>.toml` | Desired state, editable |
 | `/etc/rak/apps/<app>.env` | Secrets, readable by root only |
 | `/etc/rak/apps/<app>.key` | Deploy key, readable by root only |
-| `/var/lib/rak/apps/<app>/` | Copy of the repository, manifests, last update attempt, last `build.log` and records of the tool |
+| `/var/lib/rak/apps/<app>/` | Copy of the repository, manifests, last version dealt with, last `build.log` and records of the tool |
 | `/srv/apps/<app>/` | `releases/` and `data/` |
 | `/srv/removed/` | Data and secrets of removed apps |
 | `/var/log/nginx/<app>.*.log` | nginx logs, rotated with the others |

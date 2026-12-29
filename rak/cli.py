@@ -117,15 +117,18 @@ def cmd_status(arguments):
 
     def show(config):
         release = model.Release.load(config)
-        deployed = f", release {release.current}" if release.current else ", not deployed"
+        deployed = f", release {release.label(release.current)}" if release.current else ", not deployed"
         changes = engine.plan(config)
         print(f"{config.name}: {config.state}{deployed}, {config.domain}, port {config.port}"
-              + (", automatic updates" if config.auto_update else "")
               + (f", {len(changes)} differences" if changes else ""))
         if config.auto_update:
-            refused, problem = deploy.Attempt.load(config).error, system.read(update_problem(config))
-            if refused:
-                print(f"  last deployment failed, waiting for another commit: {refused}")
+            followed, problem = deploy.Followed.load(config), system.read(update_problem(config))
+            print("  automatic updates: waiting for a version "
+                  + (f"above {followed.mark}" if followed.mark else "tag") + f" on {config.branch}")
+            if followed.error:
+                print(f"  last deployment failed: {followed.error}")
+            if followed.outside:
+                print(f"  {followed.outside} is ignored: it is not on {config.branch}")
             if problem:
                 print(f"  the last search for updates failed: {problem.strip()}")
         for item in changes:
@@ -136,28 +139,50 @@ def cmd_status(arguments):
 
 def cmd_deploy(arguments):
     config = deployable(arguments.app)
-    deploy_commit(config, arguments.ref or config.branch)
+    repository = deploy.Repository(config)
+    repository.fetch(reporter(config))
+    if arguments.ref:
+        commit = repository.commit(arguments.ref)
+        tag = arguments.ref if repository.query("show-ref", "--verify", "-q", f"refs/tags/{arguments.ref}")[0] == 0 else ""
+        deploy_commit(config, commit, tag)
+        return
+    tag = repository.followed()
+    if not tag:
+        raise Error(f"no version to deploy: there is no tag such as v1.0.0 on {config.branch}. "
+                    f"Push one, or deploy the branch itself: rak deploy {config.name} --ref {config.branch}")
+    commit = repository.commit(f"refs/tags/{tag}")
+    release = model.Release.load(config)
+    if (release.current and release.current not in release.versions and not commit.startswith(release.current)
+            and repository.contains(release.current, commit)):
+        raise Error(f"the current release {release.current} is more recent than {tag}, the highest version. "
+                    f"To go back to it: rak deploy {config.name} --ref {tag}")
+    deploy_commit(config, commit, tag)
 
 
-def deploy_commit(config, reference, tip=""):
+def deploy_commit(config, commit, tag):
     report = reporter(config)
     try:
         # Start from a sound machine, so that a later failure can only come from the new release.
         engine.apply(config, report)
-        name = deploy.prepare(config, reference, report)
-        new = name != model.Release.load(config).current
+        name = deploy.prepare(config, commit, report)
+        release = model.Release.load(config)
+        new = name != release.current
         if new:
-            engine.switch(config, name, report)
+            engine.switch(config, name, report, tag)
+        elif tag and release.versions.get(name) != tag:
+            release.versions[name] = tag
+            release.save(config)
     except Temporary:
         raise
     except Error as error:
-        deploy.Attempt.record(config, tip, first_line(error))
+        deploy.Followed.record(config, f"{tag or commit[:12]}: {first_line(error)}")
         raise
-    deploy.Attempt.record(config, tip)
+    deploy.Followed.record(config)
+    label = model.Release.load(config).label(name)
     if not new:
-        print(f"{config.name}: {name} is already deployed")
+        print(f"{config.name}: {label} is already deployed")
     else:
-        print(f"{config.name}: {name} deployed" + ("" if config.state == "running" else ", the app is stopped"))
+        print(f"{config.name}: {label} deployed" + ("" if config.state == "running" else ", the app is stopped"))
 
 
 def first_line(error):
@@ -165,7 +190,7 @@ def first_line(error):
 
 
 def cmd_update(arguments):
-    """Deploy the new commits of the apps that follow their branch. Run by a timer."""
+    """Deploy the new versions of the apps with auto_update. Run by a timer."""
     done = []
 
     def update(config):
@@ -175,13 +200,13 @@ def cmd_update(arguments):
         path, problem = update_problem(config), None
         try:
             # Most passes stop here, without the lock.
-            tip = deploy.Repository(config).remote_tip()
-            if tip != deploy.Attempt.load(config).commit:
+            repository, followed = deploy.Repository(config), deploy.Followed.load(config)
+            seen = repository.candidates(followed.mark)
+            if seen and seen != followed.seen:
                 with engine.lock():
                     # A command may have changed something in the meantime: then wait for the next pass.
-                    if model.load_config(config.name) == config and tip != deploy.Attempt.load(config).commit:
-                        done.append(config)
-                        deploy_commit(config, tip, tip)
+                    if model.load_config(config.name) == config and deploy.Followed.load(config) == followed:
+                        deploy_newer(config, repository, seen)
         except engine.Busy:
             done.append(config)
             print(f"{config.name}: another rak command is running, the update waits for the next pass")
@@ -195,6 +220,21 @@ def cmd_update(arguments):
                 else:
                     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
                     system.write(path, problem, 0o600)
+
+    def deploy_newer(config, repository, seen):
+        repository.fetch(reporter(config))
+        followed = deploy.Followed.load(config)  # the new tags may name what is already deployed
+        tag = repository.followed()
+        commit = repository.commit(f"refs/tags/{tag}") if tag else ""
+        release = model.Release.load(config)
+        unnamed = commit.startswith(release.current) and release.current not in release.versions
+        if deploy.newer(tag, followed.mark) or unnamed:
+            done.append(config)
+            deploy_commit(config, commit, tag)
+        else:
+            followed.seen, followed.outside = seen, repository.highest()
+            followed.save(config)
+
     code = each(model.load_configs(), update)
     if not done and not code:
         print("nothing to update")
@@ -207,9 +247,9 @@ def cmd_rollback(arguments):
     if not release.previous:
         raise Error(f"{config.name} has no previous release")
     # First, so that an automatic update never undoes this, even after an interruption.
-    deploy.Attempt.record(config)
+    deploy.Followed.record(config)
     engine.switch(config, release.previous, reporter(config))
-    print(f"{config.name}: back to {release.previous}")
+    print(f"{config.name}: back to {release.label(release.previous)}")
 
 
 def cmd_run(arguments):
@@ -288,13 +328,13 @@ def parser():
     create.add_argument("--max-upload", help="largest request accepted by nginx (default: 100M)")
     create.add_argument("--no-tls", dest="tls", action="store_const", const=False)
     create.add_argument("--auto-update", action="store_const", const=True,
-                        help="after the first deployment, deploy each new commit of the branch")
+                        help="after the first deployment, deploy each new version tag of the branch")
     add("set", cmd_set, "Change settings, such as: set blog memory=300M").add_argument("values", nargs="+")
     add("key", cmd_key, "Show the deploy key to add to a private repository. Created if needed.")
-    add("deploy", cmd_deploy, "Fetch, build and run the last commit of the branch.").add_argument(
+    add("deploy", cmd_deploy, "Fetch, build and run the highest version tag of the branch, such as v1.2.0.").add_argument(
         "--ref", help="deploy this branch, tag or commit instead")
     add("rollback", cmd_rollback, "Go back to the previous release.")
-    add("update", cmd_update, "Deploy the new commits of the apps with auto_update. Runs every two minutes.", "none")
+    add("update", cmd_update, "Deploy the new versions of the apps with auto_update. Runs every two minutes.", "none")
     add("run", cmd_run, "Run one command as the app, with its secrets and data: run blog -- ./bin/import").add_argument(
         "command_line", nargs=argparse.REMAINDER, metavar="command")
     add("start", cmd_start, "Start an app, now and at boot.")
