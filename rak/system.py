@@ -37,6 +37,12 @@ def run(*command, env=None):
         raise Error(f"command failed ({code}): {' '.join(command)}\n{output}")
 
 
+def attached(*command):
+    """Run a command that uses the terminal, or the input and output, of the user. Return its exit code."""
+    checkpoint(" ".join(command))
+    return subprocess.run(command).returncode
+
+
 def pipe(producer, consumer, env=None):
     """Run "producer | consumer" and require both to succeed."""
     checkpoint(f"{' '.join(producer)} | {' '.join(consumer)}")

@@ -149,10 +149,27 @@ class Units:
     def unit(self, name, suffix="service"):
         return f"app-{self.config.name}-{name}.{suffix}"
 
+    def sandbox(self, port):
+        """Account, environment, limits and isolation of everything that runs with the data of the app."""
+        config = self.config
+        return f"""\
+Slice={self.slice}
+User={config.user}
+Group={config.user}
+UMask=0027
+WorkingDirectory={config.releases_dir}/{self.release.current}
+Environment=HOME={config.home}/data
+Environment=DATA_DIR={config.home}/data
+{f"Environment=PORT={config.port}" if port else ""}
+EnvironmentFile={config.env_path}
+{HARDENING}TemporaryFileSystem={APPS_DIR}:ro
+BindReadOnlyPaths={config.home}
+BindPaths={config.home}/data
+"""
+
     def service(self, name, command, task=False):
         config, unit = self.config, self.unit(name)
         escaped = command.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
-        port = f"Environment=PORT={config.port}\n" if name == self.manifest.http else ""
         kind = "Type=oneshot" if task else "Type=exec\nRestart=always\nRestartSec=5"
         install = "" if task else "\n[Install]\nWantedBy=multi-user.target\n"
         body = f"""\
@@ -165,19 +182,8 @@ StartLimitBurst=10
 
 [Service]
 {kind}
-Slice={self.slice}
-User={config.user}
-Group={config.user}
-UMask=0027
-WorkingDirectory={config.releases_dir}/{self.release.current}
-Environment=HOME={config.home}/data
-Environment=DATA_DIR={config.home}/data
-{port}EnvironmentFile={config.env_path}
 ExecStart=/bin/sh -c "{escaped}"
-{HARDENING}TemporaryFileSystem={APPS_DIR}:ro
-BindReadOnlyPaths={config.home}
-BindPaths={config.home}/data
-"""
+{self.sandbox(port=name == self.manifest.http)}"""
         if not task:
             # Recorded by systemd at each start, so it always describes the running process.
             revision = self.revision(body)
@@ -342,7 +348,7 @@ class NginxSite:
 """
         else:
             content = f"""\
-    client_max_body_size 100M;
+    client_max_body_size {config.max_upload};
     location / {{
         proxy_pass http://127.0.0.1:{config.port};
         proxy_http_version 1.1;
@@ -536,6 +542,20 @@ class InterruptedBuild:
         system.run("systemctl", "daemon-reload")
 
 
+class InterruptedRun:
+    """The same for the command of "rak run"."""
+
+    def __init__(self, config):
+        self.unit = f"rak-run-{config.name}.service"
+
+    def drift(self):
+        _, state = system.query("systemctl", "is-active", "--", self.unit)
+        return "stop an interrupted rak run" if state in ("activating", "active", "deactivating") else None
+
+    def fix(self):
+        system.run("systemctl", "stop", "--", self.unit)
+
+
 class OldReleases:
     """Keep the current release and the previous one, plus the one before during a trial. Also cleans up after an interrupted build."""
 
@@ -626,11 +646,12 @@ def resources(config, release):
     """The resources of an app, in the order in which they must be corrected."""
     site = NginxSite(config, release)
     if config.state == "removed":
-        return [InterruptedBuild(config), Units(config, release), site, Certificates(config), RemovedFiles(config),
-                RemovedUser(config), AutoUpdate()]
+        return [InterruptedBuild(config), InterruptedRun(config), Units(config, release), site,
+                Certificates(config), RemovedFiles(config), RemovedUser(config), AutoUpdate()]
     home = config.home
     return [
         InterruptedBuild(config),
+        InterruptedRun(config),
         Directory(CONFIG_DIR, 0o755),
         Directory(STATE_DIR, 0o755),
         Directory(STATE_DIR / config.name, 0o755),

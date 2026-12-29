@@ -7,7 +7,7 @@ image=rak-e2e
 parallel=${PARALLEL:-$(($(nproc) * 2))}
 trap 'docker ps -aq --filter "name=^$image-$$-" | xargs -r docker rm -f >/dev/null' EXIT
 scenarios=("$@")
-[[ $# -gt 0 ]] || scenarios=(lifecycle refusals isolation deployment first_deployment_fails small_disk reboot auto_update update_timer refused_then_rollback
+[[ $# -gt 0 ]] || scenarios=(lifecycle refusals isolation deployment first_deployment_fails small_disk reboot auto_update update_timer refused_then_rollback existing_data uploads run_command
     interrupt_create interrupt_stop:{1,2}/2 interrupt_domain:{1,2}/2 interrupt_remove:{1,2,3}/3
     interrupt_archive:{1,2,3}/3 interrupt_first:{1,2,3}/3 interrupt_deploy:{1,2,3,4}/4 interrupt_refused:{1,2,3,4}/4
     interrupt_update:{1,2}/2 interrupt_auto_{on,off})

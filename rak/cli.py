@@ -7,10 +7,10 @@ import sys
 import time
 
 from . import deploy, engine, model, system
-from .resources import update_problem
+from .resources import InterruptedRun, Units, update_problem
 from .system import Error, Temporary
 
-SETTINGS = ("repo", "branch", "domain", "port", "memory", "build_memory", "tls", "auto_update")
+SETTINGS = ("repo", "branch", "domain", "port", "memory", "build_memory", "max_upload", "tls", "auto_update")
 
 
 def existing(name):
@@ -212,6 +212,31 @@ def cmd_rollback(arguments):
     print(f"{config.name}: back to {release.previous}")
 
 
+def cmd_run(arguments):
+    """Run one command like the processes of the app, with the lock held: no deployment in the meantime."""
+    config = deployable(arguments.app)
+    release = model.Release.load(config)
+    command = arguments.command_line[1:] if arguments.command_line[:1] == ["--"] else arguments.command_line
+    if not command:
+        raise Error(f"no command given, such as: rak run {config.name} -- ls -l")
+    if not release.current:
+        raise Error(f"{config.name} has no release yet; run: rak deploy {config.name}")
+    leftover = InterruptedRun(config)
+    if leftover.drift():
+        leftover.fix()
+    properties = [f"--property={line}" for line in Units(config, release).sandbox(port=True).splitlines() if line]
+    terminal = "--pty" if sys.stdin.isatty() and sys.stdout.isatty() else "--pipe"
+    try:
+        # The shell finds the command from the directory of the release. systemd would replace a single "$".
+        return system.attached("systemd-run", "--quiet", "--collect", "--wait", terminal, "--service-type=exec",
+                               f"--unit={leftover.unit}", *properties, "--", "/bin/sh", "-c", 'exec "$$@"', "sh",
+                               *(word.replace("$", "$$") for word in command))
+    finally:
+        # Ctrl-C only stops systemd-run.
+        if leftover.drift():
+            leftover.fix()
+
+
 def deployable(name):
     config = existing(name)
     if config.state == "removed":
@@ -260,6 +285,7 @@ def parser():
     create.add_argument("--port", type=int, help="default: first free port from 3000")
     create.add_argument("--memory", help="limit for the whole app, such as 300M (default: 512M)")
     create.add_argument("--build-memory", help="limit for the build (default: 512M)")
+    create.add_argument("--max-upload", help="largest request accepted by nginx (default: 100M)")
     create.add_argument("--no-tls", dest="tls", action="store_const", const=False)
     create.add_argument("--auto-update", action="store_const", const=True,
                         help="after the first deployment, deploy each new commit of the branch")
@@ -269,6 +295,8 @@ def parser():
         "--ref", help="deploy this branch, tag or commit instead")
     add("rollback", cmd_rollback, "Go back to the previous release.")
     add("update", cmd_update, "Deploy the new commits of the apps with auto_update. Runs every two minutes.", "none")
+    add("run", cmd_run, "Run one command as the app, with its secrets and data: run blog -- ./bin/import").add_argument(
+        "command_line", nargs=argparse.REMAINDER, metavar="command")
     add("start", cmd_start, "Start an app, now and at boot.")
     add("stop", cmd_stop, "Stop an app, now and at boot.")
     add("plan", cmd_plan, "Show what apply would change.", "optional")
