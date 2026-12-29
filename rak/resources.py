@@ -196,7 +196,7 @@ BindPaths={config.home}/data
             return {}
         head = HEADER + self.config.name + "\n"
         files = {self.slice: f"{head}[Unit]\nDescription={self.config.name}: limits\n\n[Slice]\n"
-                             f"MemoryAccounting=true\nMemoryMax={self.config.memory}\nTasksMax=512\n"}
+                             f"MemoryAccounting=true\nMemoryMax={self.config.memory}\nMemorySwapMax=0\nTasksMax=512\n"}
         for name, command in self.manifest.processes.items():
             files[self.unit(name)] = self.service(name, command)
         for name, (command, schedule) in self.manifest.tasks.items():

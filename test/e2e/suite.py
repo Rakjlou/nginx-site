@@ -352,6 +352,7 @@ def isolation():
     group = shell("systemctl show -P ControlGroup rak-my_app.slice")
     real = shell(f"cat /sys/fs/cgroup/memory{group}/memory.limit_in_bytes /sys/fs/cgroup{group}/memory.max 2>/dev/null")
     assert real == str(120 << 20), f"limit really applied: {real!r}"
+    assert shell("systemctl show -P MemorySwapMax rak-my_app.slice") == "0", "swap would extend the limit"
     # Static sites
     assert serves("static page|200", app="my")
     assert "|404" in get("/.hidden", app="my")

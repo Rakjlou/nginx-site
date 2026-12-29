@@ -161,6 +161,7 @@ TimeoutStartSec=1800
 StandardOutput=truncate:{log}
 StandardError=inherit
 MemoryMax={config.build_memory}
+MemorySwapMax=0
 TasksMax=512
 CPUWeight=20
 Nice=10
