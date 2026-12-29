@@ -15,11 +15,10 @@ from pathlib import Path
 
 from . import system
 from .model import Release, parse_manifest, tomllib
-from .resources import APPS_DIR, HARDENING, HEADER, build_unit
+from .resources import APPS_DIR, HARDENING, HEADER, RUNTIME_UNITS, InterruptedBuild
 from .system import Error, Temporary
 
 MANIFEST = "rak.toml"
-RUNTIME_UNITS = Path("/run/systemd/system")
 MARGIN = 512 << 20  # bytes left free for the rest of the server
 PLACEHOLDERS = {".gitkeep", ".gitignore"}
 
@@ -151,7 +150,7 @@ def prepare(config, reference, report):
         return name
     text, manifest = repository.manifest(commit)
     release = Release.load(config)
-    kept = [config.releases_dir / other for other in (release.current, release.previous) if other]
+    kept = [config.releases_dir / other for other in release.kept]
     check_space(kept)
     directory = config.releases_dir / name
     try:
@@ -190,7 +189,7 @@ def megabytes(size):
 
 def build(config, manifest, directory, date):
     """Run the build in its own sandbox: no secrets, no data, its own memory limit."""
-    unit = build_unit(config)
+    unit = InterruptedBuild(config).unit
     log = config.state_dir / "build.log"
     escaped = manifest.build.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
     system.run("mkdir", "-p", str(RUNTIME_UNITS))
@@ -225,12 +224,11 @@ BindPaths={directory}
     system.checkpoint(f"build {directory}")
     try:
         code, output = system.query("systemctl", "start", "--", unit)
-    except KeyboardInterrupt:
-        system.query("systemctl", "stop", "--", unit)
-        raise
-    if code:
         _, result = system.query("systemctl", "show", "-P", "Result", "--", unit)
         _, status = system.query("systemctl", "show", "-P", "ExecMainStatus", "--", unit)
+    finally:
+        InterruptedBuild(config).fix()
+    if code:
         reason = "it lasted more than 30 minutes" if result == "timeout" else f"exit code {status}"
         if result == "oom-kill" or status in ("9", "137"):  # killed, itself or one of its commands
             reason = f"it was killed, probably because it needs more than build_memory = {config.build_memory}"

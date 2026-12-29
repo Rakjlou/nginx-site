@@ -7,7 +7,7 @@ import sys
 import time
 
 from . import deploy, engine, model, system
-from .resources import RUN_DIR
+from .resources import update_problem
 from .system import Error, Temporary
 
 SETTINGS = ("repo", "branch", "domain", "port", "memory", "build_memory", "tls", "auto_update")
@@ -162,11 +162,6 @@ def deploy_commit(config, reference, tip=""):
 
 def first_line(error):
     return str(error).partition("\n")[0]
-
-
-def update_problem(config):
-    """Why the last search for updates could not finish. Forgotten at boot."""
-    return RUN_DIR / f"update-{config.name}"
 
 
 def cmd_update(arguments):

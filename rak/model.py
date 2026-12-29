@@ -137,6 +137,12 @@ class Release:
     previous: str = ""
     # The current release has not proved that it works. "previous" replaces it if it does not.
     trial: bool = False
+    # Only during a trial: the one before "previous", so that a refused release takes nothing away.
+    older: str = ""
+
+    @property
+    def kept(self):
+        return [name for name in (self.current, self.previous, self.older) if name]
 
     @staticmethod
     def path(config):

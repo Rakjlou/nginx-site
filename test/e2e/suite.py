@@ -151,8 +151,16 @@ def machine(times=False):
     return "\n".join(lines)
 
 
+def leftovers(app="blog"):
+    """What an app leaves outside the archives. Must be empty once it is removed."""
+    return shell(f"ls -d /var/log/nginx/{app}.* /run/systemd/system/rak-build-{app}.* /run/rak/update-{app} "
+                 f"/run/rak/units/app-{app}-* 2>/dev/null; systemctl list-units --all --plain --no-legend "
+                 f"'rak-build-{app}.*' 'app-{app}-*'")
+
+
 def reset():
     tool("remove", "blog", "--purge", "--yes")
+    assert not leftovers(), leftovers()
     shell("rm -rf /root/git")
 
 
@@ -602,6 +610,41 @@ def update_timer():
     settled("apply")
 
 
+def refused_then_rollback():
+    """A refused release takes nothing away: the two releases before it stay."""
+    commit(version="1")
+    tool(*CREATE)
+    first = tool("deploy", "blog").split()[-2]
+    second = release(version="2")
+    commit(version="3", broken="yes")
+    output = tool("deploy", "blog", code=1)
+    assert "refused" in output and f"delete the release {first}" not in output, output
+    assert sorted(os.listdir("/srv/apps/blog/releases")) == sorted([first, second])
+    settled("apply")
+    tool("rollback", "blog")
+    assert serves("1|200", path="/version")
+    settled("apply")
+    # Also when the refused release is the one of a rollback.
+    tool("stop", "blog")
+    fourth = release(version="4", broken=None)
+    release(version="5", broken="yes")
+    tool("start", "blog", code=1)
+    assert serves("1|200", path="/version"), "a release that was never checked is no fallback"
+    release(version="6", broken=None)
+    assert fourth not in os.listdir("/srv/apps/blog/releases")
+    assert len(os.listdir("/srv/apps/blog/releases")) == 2
+
+    # Nothing stays after a failed build and a removal, not even rotated logs.
+    commit(manifest=BUILD, **{"build.sh": "exit 1"})
+    tool("deploy", "blog", code=1)
+    assert "rak-build" not in shell("systemctl list-units --all --failed")
+    get()
+    shell("cp /var/log/nginx/blog.access.log /var/log/nginx/blog.access.log.1; touch /var/log/nginx/blogger.access.log")
+    tool("remove", "blog", "--yes")
+    assert not leftovers(), leftovers()
+    assert Path("/var/log/nginx/blogger.access.log").exists()
+
+
 def small_disk():
     """No build when the disk could fill up."""
     shell("mkdir -p /srv; mount -t tmpfs -o size=800M tmpfs /srv")
@@ -715,6 +758,9 @@ def interrupt_refused():
     for point in itertools.count(first, step):
         reset()
         prepare_deploy()
+        tool("deploy", "blog")
+        kept = os.listdir("/srv/apps/blog/releases")
+        assert len(kept) == 2
         commit(manifest=BUILD.replace("process.worker", "process.other"), version="3", broken="yes")
         result = subprocess.run([sys.executable, "-c", KILLER, str(point), "deploy", "blog"],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -727,8 +773,8 @@ def interrupt_refused():
         subprocess.run([TOOL, "apply", "blog"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         tool("status")
         settled("apply", "blog")
-        assert serves("1|200", path="/version"), where
-        assert len(os.listdir("/srv/apps/blog/releases")) == 1, where
+        assert serves("2|200", path="/version"), where
+        assert sorted(os.listdir("/srv/apps/blog/releases")) == sorted(kept), where
         assert Path("/srv/apps/blog/data/files/base").read_text() == "precious"
     assert count > 2
     print(f"  refused: {count} interruptions")

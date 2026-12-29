@@ -21,7 +21,7 @@ Each app has a desired state. Every command records what you want, then applies 
 sudo install -m 755 dist/rak /usr/local/bin/rak
 ```
 
-Keep this path: the automatic updates use it. Install the new file over the old one to upgrade. To uninstall, remove the apps, then the file.
+Keep this path: the automatic updates use it. Install the new file over the old one to upgrade. To uninstall, remove the apps, then `/usr/local/bin/rak`, `/etc/rak`, `/var/lib/rak`, `/srv/apps` and `/etc/nginx/conf.d/rak.conf`, and reload nginx. `/srv/removed` holds the archives: look at it before deleting it.
 
 ## Commands
 
@@ -37,7 +37,7 @@ sudo rak status [app]
 sudo rak set blog memory=300M    # repo, branch, domain, port, memory, build_memory, tls, auto_update
 sudo rak stop blog               # stays stopped after a reboot
 sudo rak start blog
-sudo rak remove blog             # keeps data and secrets in /srv/removed
+sudo rak remove blog             # keeps data and secrets in /srv/removed, not the logs
 sudo rak remove blog --purge
 ```
 
@@ -82,7 +82,7 @@ The build has network access, but neither the secrets nor the data. Its temporar
 4. The processes stop, then start on the new release.
 5. The release must answer the health check and its processes must stay up. Otherwise the previous release is put back and the command fails.
 
-The current and previous releases are kept, older and failed ones are deleted. A build is refused when it could leave less than 512 MB free.
+The current and previous releases are kept, older and failed ones are deleted. A refused release takes nothing away: both releases before it stay. A build is refused when it could leave less than 512 MB free.
 
 **Going back restores the code, not the data.** An app that changes its database schema must save it first, or stay compatible with the previous release. Git submodules and Git LFS are not supported.
 

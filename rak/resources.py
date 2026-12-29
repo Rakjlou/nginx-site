@@ -22,6 +22,8 @@ ACME_DIR = Path("/var/lib/rak/acme")
 NGINX_COMMON = Path("/etc/nginx/conf.d/rak.conf")
 # Emptied at boot, like the processes it describes.
 RUN_DIR = Path("/run/rak")
+RUNTIME_UNITS = Path("/run/systemd/system")
+NGINX_LOGS = Path("/var/log/nginx")
 
 HEADER = "# Managed by rak, do not edit. App: "
 
@@ -355,8 +357,8 @@ class NginxSite:
         proxy_send_timeout 300s;
     }}
 """
-        content += (f"    access_log /var/log/nginx/{config.name}.access.log;\n"
-                    f"    error_log /var/log/nginx/{config.name}.error.log;\n")
+        content += (f"    access_log {NGINX_LOGS}/{config.name}.access.log;\n"
+                    f"    error_log {NGINX_LOGS}/{config.name}.error.log;\n")
         ipv6 = Path("/proc/net/if_inet6").exists()
         plain = (f"{HEADER}{config.name}\nserver {{\n    listen 80;\n" + ("    listen [::]:80;\n" if ipv6 else "")
                  + f"    server_name {config.domain};\n")
@@ -463,10 +465,16 @@ class RemovedFiles:
         self.config = config
         self.archive = REMOVED_DIR / config.archive
 
+    def paths(self):
+        config = self.config
+        paths = [config.home, config.env_path, config.key_path, STATE_DIR / config.name, update_problem(config)]
+        for kind in ("access", "error"):  # with the rotated ones
+            paths += sorted(NGINX_LOGS.glob(f"{config.name}.{kind}.log*"))
+        return [path for path in paths if os.path.lexists(path)]
+
     def drift(self):
         config = self.config
-        paths = [config.home, config.env_path, config.key_path, STATE_DIR / config.name]
-        if not any(os.path.lexists(path) for path in paths):
+        if not self.paths():
             return None
         if config.purge:
             return "delete the files, data and secrets"
@@ -481,9 +489,8 @@ class RemovedFiles:
                 system.write(self.archive / "env", secrets, 0o600)
             if os.path.lexists(self.config.home / "data"):
                 system.move(self.config.home / "data", self.archive / "data")
-        for path in (self.config.home, self.config.env_path, self.config.key_path, STATE_DIR / self.config.name):
-            if os.path.lexists(path):
-                system.delete(path)
+        for path in self.paths():
+            system.delete(path)
 
 
 class RemovedUser:
@@ -501,30 +508,38 @@ class RemovedUser:
         system.run("userdel", self.config.user)
 
 
-def build_unit(config):
-    return f"rak-build-{config.name}.service"
+def update_problem(config):
+    """Why the last search for updates could not finish. Forgotten at boot."""
+    return RUN_DIR / f"update-{config.name}"
 
 
 class InterruptedBuild:
     """systemd runs the builds, so one can outlive the command that started it."""
 
     def __init__(self, config):
-        self.unit = build_unit(config)
+        self.unit = f"rak-build-{config.name}.service"
+        self.path = RUNTIME_UNITS / self.unit
 
     def drift(self):
         # Checked with the lock held: no command is waiting for this build.
         _, state = system.query("systemctl", "is-active", "--", self.unit)
-        return "stop an interrupted build" if state in ("activating", "active", "deactivating") else None
+        # A failed unit stays known to systemd even without its file.
+        left = self.path.exists() or state in ("activating", "active", "deactivating", "failed")
+        return "clean up an interrupted build" if left else None
 
     def fix(self):
-        system.run("systemctl", "stop", "--", self.unit)
+        """Also used at the end of each build."""
+        system.query("systemctl", "stop", "--", self.unit)
+        system.query("systemctl", "reset-failed", "--", self.unit)
+        system.delete(self.path)
+        system.run("systemctl", "daemon-reload")
 
 
 class OldReleases:
-    """Keep the current release and the previous one. Also cleans up after an interrupted build."""
+    """Keep the current release and the previous one, plus the one before during a trial. Also cleans up after an interrupted build."""
 
     def __init__(self, config, release):
-        self.config, self.kept = config, {release.current, release.previous}
+        self.config, self.kept = config, release.kept
 
     def paths(self):
         directories = self.config.releases_dir.glob("*")

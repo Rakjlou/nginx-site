@@ -19,10 +19,10 @@ def checkpoint(label):
     """Called before each change. Tests replace it to simulate a crash there."""
 
 
-def query(*command, env=None):
-    """Run a read-only command. Return (exit code, output)."""
+def query(*command, env=None, errors=subprocess.STDOUT):
+    """Run a read-only command. Return (exit code, output), error messages included by default."""
     try:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
                                 text=True, errors="replace", env=env)
     except FileNotFoundError:
         raise Error(f"{command[0]} is not installed") from None
