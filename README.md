@@ -24,7 +24,7 @@ Before using nginx-site, ensure these tools are installed on your system:
 **Installation example (Debian/Ubuntu):**
 ```bash
 sudo apt update
-sudo apt install nginx git certbot python3-certbot-nginx
+sudo apt install nginx git certbot python3-certbot-nginx jq
 ```
 
 ## Installation
@@ -146,7 +146,7 @@ nginx-site create app \
   --port 3000
 ```
 
-**Optional:** Omit `--port` to auto-detect the first available port in range 3000-4000.
+**Optional:** Omit `--port` to auto-detect the first available port in range 3000-4000. Ports assigned to stopped projects stay reserved, and `create` refuses a port already used or assigned.
 
 This creates everything from static sites, plus:
 - Systemd service file
@@ -178,6 +178,10 @@ nginx-site list
 
 # Show configuration file paths
 nginx-site config {project}
+
+# Apply the current ownership rules to a project created before 1.2
+nginx-site secure {project} --dry-run
+nginx-site secure {project}
 
 # Remove a project completely
 nginx-site remove {project}
@@ -243,6 +247,7 @@ Nginx configurations are stored in `/home/{project}/config/nginx.conf` and symli
 - Serves files from `/home/{project}/site`
 - Default index: `index.html`
 - Supports clean URLs (`/about` serves `about.html`)
+- Hidden files (`.git`, `.env`...) return 404, except `/.well-known/`
 
 **Application Site Template:**
 - Reverse proxy to `http://127.0.0.1:{port}`
@@ -269,6 +274,8 @@ User={project}
 Group={project}
 Restart=always
 RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
 StandardOutput=journal
 StandardError=journal
 
@@ -407,7 +414,6 @@ sudo journalctl -u {project}.service -f
 ### What nginx-site Does NOT Handle:
 - Application dependencies and builds directly (managed applications delegate them to project hooks)
 - Dependency validation (checking if nginx/git/certbot are installed)
-- Input validation (port conflicts, existing users, domain conflicts)
 - Database setup
 - Backup/restore functionality
 
@@ -462,8 +468,9 @@ sudo certbot renew
 ### Permission issues
 
 ```bash
-# Ensure correct ownership
-sudo chown -R {project}:{project} /home/{project}
+# Restore the expected ownership (never chown the whole home to the project:
+# it would let the application rewrite files that root trusts)
+sudo nginx-site secure {project}
 
 # Check file permissions
 ls -la /home/{project}
@@ -471,14 +478,35 @@ ls -la /home/{project}
 
 ## Security Considerations
 
-- Each project runs under its own system user (privilege separation)
-- `.env` files are created with mode 600 (owner read/write only)
-- System users are created with `-r` flag (system user, no login shell by default)
-- All application processes run as non-root users
+- Each project runs under its own system user, and application processes run as non-root users
+- Commands only act on projects created by nginx-site, never on other accounts
+- `create` refuses a name already used by a system unit, an nginx site or a home directory
+- A manifest can only declare units of its own project: system units and units of other projects are refused
+
+Root reads or writes some files in a project's home, so the project must not be able to replace them:
+
+| Path | Owner | Mode | Project access |
+| --- | --- | --- | --- |
+| `/home/{project}` | `root:{project}` | 1771 | create and manage its own files |
+| `config/` | `root:{project}` | 1770 | create and manage its own files |
+| `config/nginx.conf`, `config/nginx.d/` | `root:root` | 644, 755 | read |
+| `config/.env`, `config/nginx-site.json` | `root:{project}` | 640 | read |
+| `logs/` | `root:www-data` | 750 | none |
+| `site/` | `{project}:www-data` | 750 | full |
+
+Other projects cannot read any of these directories.
+
+**Upgrading from an older version:** existing projects keep their old permissions until you run `sudo nginx-site secure {project}`. It can be run again safely, and reloads nginx. It refuses to run if the application writes its own files in `logs/`. An application or a `project` hook that modifies `config/.env` itself will no longer be able to. The project could edit `nginx.conf` and `nginx.d/` until then, so review them afterwards. The systemd hardening (`NoNewPrivileges`, `PrivateTmp`) only applies to services created from 1.2 on.
+
+**Known limitation:** the manifest and `root` hooks run from `site/`, which the project owns. A compromised application can alter them and obtain root at the next `install` or `update`. Until this is redesigned, use `root` hooks only for applications you trust with root.
+
+**Project registry:** `/var/lib/nginx-site/projects/{project}` identifies a managed project. This root-owned text file lists the systemd units it owns, one per line, and is empty for static sites and for projects whose units have not been recorded yet.
 
 ## Contributing
 
 Run `bash -n nginx-site` and `bash test/lifecycle.sh` on Linux with jq, Git and util-linux installed. The tests use temporary repositories and fake system commands; they do not provision sites or change real services.
+
+`test/security.sh` checks real accounts, permissions and nginx. It creates and deletes accounts, so run it as root **in a disposable container only**: `NGINX_SITE_DISPOSABLE=yes bash test/security.sh`.
 
 This is a simple, opinionated tool. When contributing:
 
