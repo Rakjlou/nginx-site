@@ -40,6 +40,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/version": body = Path("version").read_text()
         else: body = os.environ.get("MESSAGE", "hello")
         self.send_response(500 if path == "/health" and os.path.exists("broken") else 200); self.end_headers(); self.wfile.write(body.encode())
+    def do_POST(self):
+        left = int(self.headers["Content-Length"])
+        while left: left -= len(self.rfile.read(min(left, 1 << 20)))
+        self.send_response(200); self.end_headers(); self.wfile.write(b"received")
     def log_message(self, *args): pass
 http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
 '''
@@ -643,6 +647,84 @@ def refused_then_rollback():
     tool("remove", "blog", "--yes")
     assert not leftovers(), leftovers()
     assert Path("/var/log/nginx/blogger.access.log").exists()
+
+
+def existing_data():
+    """The procedure of the README, from the data of another installation."""
+    shell("mkdir -p /old/data/var/files; echo base > /old/data/base; echo wal > /old/data/base-wal; "
+          "echo one > /old/data/var/files/one; chmod -R go-rwx /old")
+    commit(manifest='persist = ["var/files"]\n' + MANIFEST)
+    tool(*CREATE)
+    assert shell("stat -c '%U %a' /srv/apps/blog/data; ls -A /srv/apps/blog/data") == "app-blog 700"
+    shell("cp -R /old/data/. /srv/apps/blog/data/; chown -R app-blog:app-blog /srv/apps/blog/data")
+    settled("apply")
+    name = tool("deploy", "blog").split()[-2]
+    data, code = "/srv/apps/blog/data", f"/srv/apps/blog/releases/{name}"
+    assert get(f"/read{data}/base") == "base\n|200" and get(f"/read{data}/base-wal") == "wal\n|200"
+    assert get(f"/read{code}/var/files/one") == "one\n|200"
+    assert get(f"/write{data}/base") == "written|200" and get(f"/write{code}/var/files/one") == "written|200"
+
+
+def uploads():
+    deployed()
+    shell("head -c 210000000 /dev/zero > /var/tmp/large")
+
+    def send():
+        return shell("curl -sk -o /dev/null -w '%{http_code}' --resolve blog.test:443:127.0.0.1 "
+                     "--data-binary @/var/tmp/large https://blog.test/")
+    assert send() == "413"
+    tool("set", "blog", "max_upload=lots", code=1)
+    tool("set", "blog", "max_upload=250M")
+    settled("apply")
+    time.sleep(1)
+    assert send() == "200"
+
+
+def run_command():
+    """One command, with the same rights as the app."""
+    tool(*CREATE)
+    assert "no release" in tool("run", "blog", "--", "id", code=1)
+    release()
+    Path("/etc/rak/apps/blog.env").write_text("MESSAGE='a secret'\n")
+    tool("apply")
+    process = shell("systemctl show -P InvocationID app-blog-web")
+    assert "no command" in tool("run", "blog", code=1)
+    assert tool("run", "blog", "id", "-un") == "app-blog\n"
+    assert tool("run", "blog", "--", "sh", "-c", 'echo "$MESSAGE $PORT $DATA_DIR"; ls /srv/apps') == \
+        "a secret 3000 /srv/apps/blog/data\nblog\n"
+    words = ["$HOME", "100%", "%n", 'a "b" c', "it's", "\\n", "${PORT}", "$$", "", "--pty"]
+    assert tool("run", "blog", "--", "python3", "-c", "import sys; print(sys.argv[1:])", *words) == f"{words}\n"
+    assert tool("run", "blog", "--", "cat", "rak.toml") == MANIFEST
+    for forbidden in ("cat /etc/rak/apps/blog.env", "touch new", "touch /etc/x", "ls /root", "ls /var/lib/rak/apps/blog/repo.git/x"):
+        assert subprocess.run([TOOL, "run", "blog", "--", *forbidden.split()], capture_output=True).returncode, forbidden
+    tool("run", "blog", "--", "sh", "-c", "exit 7", code=7)
+    tool("run", "blog", "--", "no-such-command", code=127)
+    assert shell(f"echo input | {TOOL} run blog -- sh -c 'cat > $DATA_DIR/in'; stat -c %U /srv/apps/blog/data/in") == "app-blog"
+    assert Path("/srv/apps/blog/data/in").read_text() == "input\n"
+    assert "a terminal" in shell(f"script -qec \"{TOOL} run blog -- sh -c 'test -t 0 && echo a terminal'\" /dev/null")
+    assert shell("systemctl show -P InvocationID app-blog-web") == process, "the app was restarted"
+    settled("apply")
+
+    # Nothing else happens in the meantime, and an interrupted command stops.
+    for interruption in (signal.SIGINT, signal.SIGKILL):
+        command = subprocess.Popen([TOOL, "run", "blog", "--", "sleep", "60"], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            time.sleep(0.1)
+            if shell("systemctl is-active rak-run-blog") == "active":
+                break
+        assert shell("systemctl show -P Slice rak-run-blog") == "rak-blog.slice"
+        assert "another rak command" in tool("stop", "blog", code=1)
+        command.send_signal(interruption)
+        command.wait()
+        if interruption == signal.SIGINT:
+            assert shell("systemctl is-active rak-run-blog") == "inactive"
+        tool("run", "blog", "--", "true")
+        settled("apply")
+
+    tool("stop", "blog")
+    assert tool("run", "blog", "--", "echo", "still works") == "still works\n"
+    settled("apply")
 
 
 def small_disk():

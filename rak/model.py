@@ -46,6 +46,7 @@ class Config:
     branch: str = "main"
     memory: str = "512M"
     build_memory: str = "512M"
+    max_upload: str = "100M"
     tls: bool = True
     auto_update: bool = False
     state: str = "running"
@@ -67,7 +68,7 @@ class Config:
                 f"{where}invalid branch")
         require(DOMAIN.fullmatch(self.domain), f"{where}invalid domain: {self.domain!r}")
         require(1024 <= self.port <= 65535, f"{where}port must be between 1024 and 65535")
-        for item in ("memory", "build_memory"):
+        for item in ("memory", "build_memory", "max_upload"):
             require(re.fullmatch(r"[1-9][0-9]*[MG]", getattr(self, item)), f"{where}{item} must look like 300M or 1G")
         require(self.state in STATES, f"{where}state must be one of {', '.join(STATES)}")
         require(re.fullmatch(r"[a-z0-9-]*", self.archive), f"{where}invalid archive name")

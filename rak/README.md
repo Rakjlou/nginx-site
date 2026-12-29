@@ -2,7 +2,7 @@
 
 Deploys and supervises the apps of one Debian server. `rak` replaces the `nginx-site` script and shares nothing with it.
 
-**Status:** `rak` deploys an app from git, goes back if it fails, and can follow a branch. Never used on a real server yet. Not supported yet: several services on one domain, redirections, a larger upload limit than 100 MB.
+**Status:** `rak` deploys an app from git, goes back if it fails, and can follow a branch. Never used on a real server yet. Not supported yet: several services on one domain, redirections.
 
 ## Principle
 
@@ -14,7 +14,7 @@ Each app has a desired state. Every command records what you want, then applies 
 
 ## Install
 
-`rak` is one file. It needs Python 3.11 and systemd 252 or later (Debian 12), nginx, certbot and git.
+`rak` is one file. It needs Python 3.11 and systemd 252 or later (Debian 12), nginx, certbot, git and dbus (installed by default on most Debian servers).
 
 ```bash
 ./build.sh
@@ -31,10 +31,11 @@ sudo rak key blog                # deploy key for a private repository
 sudo rak deploy blog             # last commit of the branch; --ref for another one
 sudo rak rollback blog           # previous release
 sudo rak set blog auto_update=true  # deploy each new commit of the branch
+sudo rak run blog -- ./bin/import --all  # one command, as the app
 sudo rak plan [app]              # what apply would change
 sudo rak apply [app]             # correct the difference
 sudo rak status [app]
-sudo rak set blog memory=300M    # repo, branch, domain, port, memory, build_memory, tls, auto_update
+sudo rak set blog memory=300M    # repo, branch, domain, port, memory, build_memory, max_upload, tls, auto_update
 sudo rak stop blog               # stays stopped after a reboot
 sudo rak start blog
 sudo rak remove blog             # keeps data and secrets in /srv/removed, not the logs
@@ -85,6 +86,32 @@ The build has network access, but neither the secrets nor the data. Its temporar
 The current and previous releases are kept, older and failed ones are deleted. A refused release takes nothing away: both releases before it stay. A build is refused when it could leave less than 512 MB free.
 
 **Going back restores the code, not the data.** An app that changes its database schema must save it first, or stay compatible with the previous release. Git submodules and Git LFS are not supported.
+
+## One command in the app
+
+`rak run <app> -- <command>` starts in the directory of the current release, with the account, secrets, data, memory limit and isolation of the app. It also works while the app is stopped.
+
+The command sees the files of the app and of the system, not `/home` or `/root`: put what it needs in the data directory, or send it on the standard input. `rak` returns its exit code. Other `rak` commands and automatic updates wait until it ends.
+
+## Existing data
+
+`rak create` makes the empty data directory `/srv/apps/<app>/data`. Fill it before the first deployment, with the old service stopped:
+
+```bash
+sudo rak create blog --repo https://github.com/me/blog.git --domain blog.example.com
+sudo cp -R /old/place/data/. /srv/apps/blog/data/
+sudo chown -R app-blog:app-blog /srv/apps/blog/data
+sudoedit /etc/rak/apps/blog.env
+sudo rak deploy blog
+```
+
+The app finds these files in `DATA_DIR`. A directory listed in `persist` keeps its path: `persist = ["var/files"]` reads `/srv/apps/<app>/data/var/files`. For SQLite, copy the `-wal` file along with the database.
+
+`rak` refuses a domain that another nginx site still uses: create the app with a temporary domain, then remove the old site and run `rak set blog domain=blog.example.com`.
+
+## Large uploads
+
+nginx refuses a request larger than `max_upload` (100M by default) with an error 413. It writes a large request to the disk before passing it to the app: allow for that space.
 
 ## Automatic updates
 
