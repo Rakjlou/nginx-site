@@ -2,7 +2,7 @@
 
 Deploys and supervises the apps of one Debian server. `rak` replaces the `nginx-site` script and shares nothing with it.
 
-**Status: step 2.** `rak` deploys an app from git and goes back if it fails. Never used on a real server yet. Next: several services on one domain, redirections and other nginx settings, then automatic updates from git.
+**Status:** `rak` deploys an app from git, goes back if it fails, and can follow a branch. Never used on a real server yet. Not supported yet: several services on one domain, redirections, a larger upload limit than 100 MB.
 
 ## Principle
 
@@ -21,7 +21,7 @@ Each app has a desired state. Every command records what you want, then applies 
 sudo install -m 755 dist/rak /usr/local/bin/rak
 ```
 
-Install the new file over the old one to upgrade. To uninstall, remove the apps, then the file.
+Keep this path: the automatic updates use it. Install the new file over the old one to upgrade. To uninstall, remove the apps, then the file.
 
 ## Commands
 
@@ -30,10 +30,11 @@ sudo rak create blog --repo https://github.com/me/blog.git --domain blog.example
 sudo rak key blog                # deploy key for a private repository
 sudo rak deploy blog             # last commit of the branch; --ref for another one
 sudo rak rollback blog           # previous release
+sudo rak set blog auto_update=true  # deploy each new commit of the branch
 sudo rak plan [app]              # what apply would change
 sudo rak apply [app]             # correct the difference
 sudo rak status [app]
-sudo rak set blog memory=300M    # repo, branch, domain, port, memory, build_memory, tls
+sudo rak set blog memory=300M    # repo, branch, domain, port, memory, build_memory, tls, auto_update
 sudo rak stop blog               # stays stopped after a reboot
 sudo rak start blog
 sudo rak remove blog             # keeps data and secrets in /srv/removed
@@ -85,6 +86,16 @@ The current and previous releases are kept, older and failed ones are deleted. A
 
 **Going back restores the code, not the data.** An app that changes its database schema must save it first, or stay compatible with the previous release. Git submodules and Git LFS are not supported.
 
+## Automatic updates
+
+With `auto_update=true`, a systemd timer looks at the branch every two minutes, without any webhook or open port, and deploys its last commit like `rak deploy`. The first deployment stays manual, and a stopped app is not updated.
+
+- A commit that fails is refused once, the previous release stays online, and `rak status` says why. It is tried again only with `rak deploy`; otherwise `rak` waits for another commit.
+- After `rak rollback` or `rak deploy --ref`, the app stays there until another commit is pushed.
+- When the repository cannot be read or the disk is too full, the next pass tries again.
+
+Anyone who can push to the branch can change what the app runs, with the rights of that app only. While an update runs, other commands are refused. `sudo systemctl stop rak-update` interrupts it, `journalctl -u rak-update` shows what it did.
+
 ## Files
 
 | Path | Content |
@@ -92,7 +103,7 @@ The current and previous releases are kept, older and failed ones are deleted. A
 | `/etc/rak/apps/<app>.toml` | Desired state, editable |
 | `/etc/rak/apps/<app>.env` | Secrets, readable by root only |
 | `/etc/rak/apps/<app>.key` | Deploy key, readable by root only |
-| `/var/lib/rak/apps/<app>/` | Copy of the repository, manifests, last `build.log` and records of the tool |
+| `/var/lib/rak/apps/<app>/` | Copy of the repository, manifests, last update attempt, last `build.log` and records of the tool |
 | `/srv/apps/<app>/` | `releases/` and `data/` |
 | `/srv/removed/` | Data and secrets of removed apps |
 | `/var/log/nginx/<app>.*.log` | nginx logs, rotated with the others |

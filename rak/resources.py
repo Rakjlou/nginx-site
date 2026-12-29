@@ -13,7 +13,7 @@ import stat
 from pathlib import Path
 
 from . import system
-from .model import APPS_DIR, CONFIG_DIR, REMOVED_DIR, SITES_DIR, STATE_DIR
+from .model import APPS_DIR, CONFIG_DIR, REMOVED_DIR, SITES_DIR, STATE_DIR, load_configs
 from .system import Error
 
 SYSTEMD_DIR = Path("/etc/systemd/system")
@@ -542,12 +542,76 @@ class OldReleases:
             system.delete(path)
 
 
+class AutoUpdate:
+    """One timer for the server, present while at least one app follows its branch."""
+
+    timer = SYSTEMD_DIR / "rak-update.timer"
+    files = {
+        SYSTEMD_DIR / "rak-update.service": """\
+# Managed by rak, do not edit.
+[Unit]
+Description=rak: automatic updates
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/rak update
+# Like Ctrl-C: also stops the build in progress.
+KillSignal=SIGINT
+KillMode=mixed
+""",
+        timer: """\
+# Managed by rak, do not edit.
+[Unit]
+Description=rak: automatic updates
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+""",
+    }
+
+    @staticmethod
+    def wanted():
+        return any(config.auto_update and config.state != "removed" for config in load_configs())
+
+    def drift(self):
+        found = {path: system.read(path) for path in self.files}
+        if not self.wanted():
+            return "stop the automatic updates" if any(text is not None for text in found.values()) else None
+        state = Units.show(self.timer.name)
+        if (found == self.files and state.get("ActiveState") == "active" and state.get("UnitFileState") == "enabled"
+                and state.get("NeedDaemonReload") != "yes"):
+            return None
+        return "start the automatic updates"
+
+    def fix(self):
+        if self.wanted():
+            for path, text in self.files.items():
+                if system.read(path) != text:
+                    system.write(path, text)
+            system.run("systemctl", "daemon-reload")
+            system.run("systemctl", "enable", "--", self.timer.name)
+            system.run("systemctl", "restart", "--", self.timer.name)
+            return
+        if self.timer.exists():
+            system.run("systemctl", "disable", "--now", "--", self.timer.name)
+        for path in self.files:
+            system.delete(path)
+        system.run("systemctl", "daemon-reload")
+
+
 def resources(config, release):
     """The resources of an app, in the order in which they must be corrected."""
     site = NginxSite(config, release)
     if config.state == "removed":
         return [InterruptedBuild(config), Units(config, release), site, Certificates(config), RemovedFiles(config),
-                RemovedUser(config)]
+                RemovedUser(config), AutoUpdate()]
     home = config.home
     return [
         InterruptedBuild(config),
@@ -568,4 +632,5 @@ def resources(config, release):
         Certificates(config),
         site,  # again, to enable HTTPS once the certificate exists
         OldReleases(config, release),
+        AutoUpdate(),
     ]

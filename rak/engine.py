@@ -8,9 +8,13 @@ import socket
 from . import health, system
 from .model import SITES_DIR, Release, load_configs
 from .resources import RUN_DIR, resources
-from .system import Error
+from .system import Error, Temporary
 
 PORTS = range(3000, 4001)
+
+
+class Busy(Temporary):
+    pass
 
 
 @contextlib.contextmanager
@@ -21,7 +25,7 @@ def lock():
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise Error("another rak command is running") from None
+            raise Busy("another rak command is running") from None
         yield
 
 
@@ -29,7 +33,7 @@ def busy():
     try:
         with lock():
             return False
-    except Error:
+    except Busy:
         return True
 
 
