@@ -5,8 +5,8 @@ import fcntl
 import re
 import socket
 
-from . import system
-from .model import SITES_DIR, load_configs, load_manifest
+from . import health, system
+from .model import SITES_DIR, Release, load_configs
 from .resources import RUN_DIR, resources
 from .system import Error
 
@@ -23,6 +23,14 @@ def lock():
         except BlockingIOError:
             raise Error("another rak command is running") from None
         yield
+
+
+def busy():
+    try:
+        with lock():
+            return False
+    except Error:
+        return True
 
 
 def foreign_sites():
@@ -77,19 +85,21 @@ def free_port():
 def plan(config):
     """List what apply would change. Changes nothing."""
     check_conflicts(config)
+    release = Release.load(config)
     changes = []
-    for resource in resources(config, load_manifest(config)):
+    for resource in resources(config, release):
         change = resource.drift()
         if change and change not in changes:
             changes.append(change)
+    if release.trial and config.state == "running":
+        changes.append(f"check the release {release.current}")
     return changes
 
 
-def apply(config, report=print):
-    """Correct each difference in order. Safe to repeat and to resume."""
-    check_conflicts(config)
+def converge(config, release, report):
+    """Correct each difference in order. Return how many there were."""
     count = 0
-    for resource in resources(config, load_manifest(config)):
+    for resource in resources(config, release):
         change = resource.drift()
         if change:
             report(change)
@@ -98,6 +108,54 @@ def apply(config, report=print):
             left = resource.drift()
             if left:
                 raise Error(f"still to do after the correction: {left}")
+    return count
+
+
+def apply(config, report=print):
+    """Make the machine match the desired state. Safe to repeat and to resume."""
+    check_conflicts(config)
+    release = Release.load(config)
+    if release.trial and config.state == "running":
+        try:
+            converge(config, release, report)
+            report(f"check the release {release.current}")
+            health.check(config, release)
+        except Error as error:
+            return roll_back(config, release, error, report)
+        release.trial = False
+        release.save(config)
+        return 1
+    count = converge(config, release, report)
     if config.state == "removed":
         system.delete(config.path)
     return count
+
+
+def roll_back(config, failed, error, report):
+    """Put the previous release back, and always end with an error."""
+    if failed.previous:
+        report(f"the release {failed.current} does not work, back to {failed.previous}")
+    else:
+        report(f"the release {failed.current} does not work and there is no previous one")
+    logs = health.logs(config, failed)
+    # Nothing to fall back on if this one fails too, so it is not on trial.
+    release = Release(current=failed.previous)
+    release.save(config)
+    message = f"the release {failed.current} was refused: {error}{logs}"
+    try:
+        converge(config, release, report)
+        if release.current:
+            health.check(config, release)
+    except Error as second:
+        raise Error(f"{message}\nThe previous release does not work either: {second}") from None
+    raise Error(message)
+
+
+def switch(config, name, report=print):
+    """Run another complete release, on trial until it has proved that it works."""
+    release = Release.load(config)
+    # A release that never proved itself is no fallback: keep the one before it.
+    previous = release.previous if release.trial else release.current
+    if name != release.current:
+        Release(current=name, previous=previous if previous != name else "", trial=True).save(config)
+    return apply(config, report)

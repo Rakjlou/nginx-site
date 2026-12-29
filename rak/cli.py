@@ -6,10 +6,10 @@ import os
 import sys
 import time
 
-from . import engine, model, system
+from . import deploy, engine, model, system
 from .system import Error
 
-SETTINGS = ("repo", "branch", "domain", "port", "memory", "tls")
+SETTINGS = ("repo", "branch", "domain", "port", "memory", "build_memory", "tls")
 
 
 def existing(name):
@@ -20,7 +20,7 @@ def existing(name):
 
 
 def apply(config):
-    if not engine.apply(config, lambda change: print(f"  {config.name}: {change}")):
+    if not engine.apply(config, reporter(config)):
         print(f"{config.name}: nothing to change")
     else:
         print(f"{config.name}: done")
@@ -115,7 +115,8 @@ def cmd_status(arguments):
     drifted = []
 
     def show(config):
-        deployed = "" if model.load_manifest(config) else ", not deployed"
+        release = model.Release.load(config)
+        deployed = f", release {release.current}" if release.current else ", not deployed"
         changes = engine.plan(config)
         print(f"{config.name}: {config.state}{deployed}, {config.domain}, port {config.port}"
               + (f", {len(changes)} differences" if changes else ""))
@@ -123,6 +124,43 @@ def cmd_status(arguments):
             print(f"  to do: {item}")
         drifted.extend(changes)
     return each(selected(arguments), show) or (1 if drifted else 0)
+
+
+def cmd_deploy(arguments):
+    config = deployable(arguments.app)
+    report = reporter(config)
+    # Start from a sound machine, so that a later failure can only come from the new release.
+    engine.apply(config, report)
+    name = deploy.prepare(config, arguments.ref or config.branch, report)
+    if name == model.Release.load(config).current:
+        print(f"{config.name}: {name} is already deployed")
+        return
+    engine.switch(config, name, report)
+    print(f"{config.name}: {name} deployed" + ("" if config.state == "running" else ", the app is stopped"))
+
+
+def cmd_rollback(arguments):
+    config = deployable(arguments.app)
+    release = model.Release.load(config)
+    if not release.previous:
+        raise Error(f"{config.name} has no previous release")
+    engine.switch(config, release.previous, reporter(config))
+    print(f"{config.name}: back to {release.previous}")
+
+
+def deployable(name):
+    config = existing(name)
+    if config.state == "removed":
+        raise Error(f"{name} is being removed; run: rak apply {name}")
+    return config
+
+
+def reporter(config):
+    return lambda change: print(f"  {config.name}: {change}", flush=True)
+
+
+def cmd_key(arguments):
+    print(deploy.public_key(deployable(arguments.app)))
 
 
 def cmd_remove(arguments):
@@ -156,8 +194,13 @@ def parser():
     create.add_argument("--branch")
     create.add_argument("--port", type=int, help="default: first free port from 3000")
     create.add_argument("--memory", help="limit for the whole app, such as 300M (default: 512M)")
+    create.add_argument("--build-memory", help="limit for the build (default: 512M)")
     create.add_argument("--no-tls", dest="tls", action="store_const", const=False)
     add("set", cmd_set, "Change settings, such as: set blog memory=300M").add_argument("values", nargs="+")
+    add("key", cmd_key, "Show the deploy key to add to a private repository. Created if needed.")
+    add("deploy", cmd_deploy, "Fetch, build and run the last commit of the branch.").add_argument(
+        "--ref", help="deploy this branch, tag or commit instead")
+    add("rollback", cmd_rollback, "Go back to the previous release.")
     add("start", cmd_start, "Start an app, now and at boot.")
     add("stop", cmd_stop, "Stop an app, now and at boot.")
     add("plan", cmd_plan, "Show what apply would change.", "optional")
@@ -176,9 +219,14 @@ def main(argv=None):
         return 1
     try:
         if arguments.command in ("plan", "status"):
+            if engine.busy():
+                print("another rak command is running: some differences may be temporary")
             return arguments.function(arguments) or 0
         with engine.lock():
             return arguments.function(arguments) or 0
+    except KeyboardInterrupt:
+        print("interrupted: repeat the command to finish it", file=sys.stderr)
+        return 130
     except (Error, EOFError) as error:
         print(f"error: {error or 'no confirmation given'}", file=sys.stderr)
         return 1

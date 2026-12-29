@@ -37,8 +37,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/write/"):
             try: Path(path[6:]).write_text("x"); body = "written"
             except OSError as error: body = type(error).__name__
+        elif path == "/version": body = Path("version").read_text()
         else: body = os.environ.get("MESSAGE", "hello")
-        self.send_response(200); self.end_headers(); self.wfile.write(body.encode())
+        self.send_response(500 if path == "/health" and os.path.exists("broken") else 200); self.end_headers(); self.wfile.write(body.encode())
     def log_message(self, *args): pass
 http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), Handler).serve_forever()
 '''
@@ -48,11 +49,14 @@ run = "exec python3 server.py"
 http = true
 [process.worker]
 run = "echo \\"$HOME 100%\\" > $DATA_DIR/worker; exec sleep infinity"
+[health]
+path = "/health"
+timeout = 5
 [task.clean]
 run = "date > $DATA_DIR/cleaned"
 schedule = "daily"
 """
-CREATE = ("create", "blog", "--repo", "https://example.com/blog.git", "--domain", "blog.test")
+CREATE = ("create", "blog", "--repo", "/root/git/blog", "--domain", "blog.test")
 
 
 def shell(command):
@@ -78,19 +82,29 @@ def settled(*arguments):
     assert machine(times=True) == before, f"{arguments} touched the machine again"
 
 
-def release(app="blog", manifest=MANIFEST):
-    """Stand-in for a deployment, which is not part of the engine."""
-    target = Path(f"/srv/apps/{app}/releases/one")
-    target.mkdir(exist_ok=True)
-    target.chmod(0o755)
-    (target / "server.py").write_text(SERVER)
-    (target / "index.html").write_text("static page")
-    (target / ".git").mkdir(exist_ok=True)
-    (target / ".git/config").write_text("secret")
-    current = Path(f"/srv/apps/{app}/current")
-    if not current.is_symlink():
-        current.symlink_to("releases/one")
-    Path(f"/var/lib/rak/apps/{app}/manifest.toml").write_text(manifest)
+def commit(app="blog", manifest=MANIFEST, **files):
+    """Publish a new version in the git repository of an app."""
+    repo = Path(f"/root/git/{app}")
+    if not repo.exists():
+        shell(f"git init -q -b main {repo}")
+    files = {"rak.toml": manifest, "server.py": SERVER, "index.html": "static page", **files}
+    for name, text in files.items():
+        path = repo / name
+        if text is None:
+            path.unlink(missing_ok=True)
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    # Fixed dates give the same commit names in each run.
+    shell(f"cd {repo} && git add -A && GIT_AUTHOR_DATE='2026-01-01T00:00Z' GIT_COMMITTER_DATE='2026-01-01T00:00Z' "
+          "git -c user.name=t -c user.email=t@t commit -q --allow-empty -m version")
+    return shell(f"git -C {repo} rev-parse HEAD")[:12]
+
+
+def release(app="blog", manifest=MANIFEST, **files):
+    name = commit(app, manifest, **files)
+    tool("deploy", app)
+    return name
 
 
 def get(path="/", app="blog", scheme="https", tries=30):
@@ -119,7 +133,7 @@ def machine(times=False):
     lines = []
     for root in ("/etc/rak", "/etc/systemd/system", "/etc/nginx", "/var/lib/rak", "/srv", "/etc/letsencrypt"):
         for path in sorted(Path(root).rglob("*")):
-            if path.name in ("worker", "cleaned"):
+            if path.name in ("worker", "cleaned") or "repo.git" in path.parts:
                 continue
             info = path.lstat()
             line = f"{path} {info.st_uid} {info.st_mode:o}"
@@ -128,7 +142,7 @@ def machine(times=False):
             if path.is_file() and "rak" in str(path) or path.name.startswith("app-") and path.is_file():
                 # The revision depends on the date of the secrets file.
                 line += " " + "".join(part for part in path.read_text().splitlines(True) if "ExecStartPre" not in part)
-            if path.name != "nginx-loaded" or times:
+            if path.name not in ("nginx-loaded", "build.log") or times:
                 lines.append(line)
     lines.append(shell("getent passwd | grep app- | cut -d: -f1,6,7"))
     lines.append(shell("systemctl list-units --all --plain --no-legend 'app-*' 'rak-*' | awk '{print $1, $3}' | sort"))
@@ -139,12 +153,13 @@ def machine(times=False):
 
 def reset():
     tool("remove", "blog", "--purge", "--yes")
+    shell("rm -rf /root/git")
 
 
 def deployed():
+    commit()
     tool(*CREATE)
-    release()
-    tool("apply", "blog")
+    tool("deploy", "blog")
 
 
 # Scenarios ---------------------------------------------------------------------
@@ -155,8 +170,6 @@ def lifecycle():
     settled(*CREATE)
     assert serves("|503"), "an app without a release must answer 503"
     release()
-    tool("status", code=1)
-    tool("apply")
     settled("apply")
     settled("start", "blog")
     tool("status")
@@ -167,9 +180,13 @@ def lifecycle():
     assert Path("/srv/apps/blog/data/cleaned").exists()
 
     # Only what changed is restarted, and new secrets restart the processes.
+    unit = Path("/etc/systemd/system/app-blog-web.service")
     before = shell("systemctl show -P InvocationID app-blog-worker")
-    release(manifest=MANIFEST.replace("exec python3", "exec  python3"))
+    unit.write_text(unit.read_text().replace("RestartSec=5", "RestartSec=6"))
+    shell("systemctl daemon-reload; systemctl restart app-blog-web")
+    assert "restart" in tool("plan") or "write app-blog-web" in tool("plan")
     tool("apply")
+    assert "RestartSec=5" in unit.read_text()
     assert before == shell("systemctl show -P InvocationID app-blog-worker"), "unrelated process restarted"
     Path("/etc/rak/apps/blog.env").write_text("MESSAGE='new secret'\n")
     tool("apply")
@@ -204,7 +221,6 @@ def lifecycle():
 
     # Units that are no longer declared disappear.
     release(manifest=MANIFEST[:MANIFEST.index("[process.worker]")])
-    tool("apply")
     assert not shell("ls /etc/systemd/system | grep -E 'app-blog-(worker|clean)'")
     settled("apply")
 
@@ -256,28 +272,30 @@ def refusals():
     tool("set", "blog", "state=removed", code=1)
     tool("status")
 
-    # A bad manifest or secrets file changes nothing.
+    # A bad manifest changes nothing.
     good = machine(times=True)
-    manifest = Path("/var/lib/rak/apps/blog/manifest.toml")
-    text, info = manifest.read_text(), manifest.stat()
     for bad in ("version = 9", "nonsense", 'version = 1\n[process.web]\nrun = "a\\nb"', "version = 1",
                 'version = 1\n[process."a-b"]\nrun = "x"', 'version = 1\n[static]\nroot = "../.."',
-                'version = 1\n[task.x]\nrun = "x"\nschedule = "sometimes"',
-                'version = 1\n[process.a]\nrun = "x"\nuser = "root"'):
-        manifest.write_text(bad)
-        tool("apply", "blog", code=1)
-    manifest.write_text(text)
-    os.utime(manifest, ns=(info.st_atime_ns, info.st_mtime_ns))
+                'version = 1\n[task.x]\nrun = "x"\nschedule = "sometimes"', None,
+                'version = 1\n[process.a]\nrun = "x"\nuser = "root"',
+                'version = 1\n[process.a]\nrun = "x"\n[health]\npath = "/"',
+                *(f'version = 1\npersist = {paths}\n[process.a]\nrun = "x"' for paths in (
+                    '["../x"]', '["/etc"]', '["a", "a/b"]', '["a", "a"]', '[".git"]', '"a"', '["a//b"]'))):
+        commit(manifest=bad)
+        tool("deploy", "blog", code=1)
     assert machine(times=True) == good
+    commit()
 
     # A file that belongs to someone else is never overwritten.
     foreign = Path("/etc/systemd/system/app-blog-extra.service")
     foreign.write_text("[Service]\nExecStart=/bin/true\n")
-    release(manifest=MANIFEST + '[process.extra]\nrun = "sleep infinity"\n')
-    tool("apply", "blog", code=1)
+    commit(manifest=MANIFEST + '[process.extra]\nrun = "sleep infinity"\n')
+    tool("deploy", "blog", code=1)
     assert foreign.read_text().startswith("[Service]")
+    assert serves("hello|200")
+    tool("status")
     foreign.unlink()
-    tool("apply", "blog")
+    tool("deploy", "blog")
 
     # An nginx failure restores the previous file, and the other app keeps working.
     broken = Path("/etc/nginx/sites-enabled/broken")
@@ -310,18 +328,17 @@ def isolation():
     # The administrator's own account has the same name as the tool.
     shell("useradd -m rak; echo mine > /home/rak/file; chmod 755 /home/rak")
     deployed()
-    tool("create", "my-app", "--repo", "https://example.com/x.git", "--domain", "my-app.test", "--memory", "100M")
+    tool("create", "my-app", "--repo", "/root/git/my-app", "--domain", "my-app.test", "--memory", "100M")
     release("my-app", MANIFEST)
-    tool("create", "my", "--repo", "https://example.com/x.git", "--domain", "my.test", "--memory", "64M")
-    release("my", 'version = 1\n[static]\nroot = "."\n')
-    tool("apply")
+    tool("create", "my", "--repo", "/root/git/my", "--domain", "my.test", "--memory", "64M")
+    release("my", 'version = 1\n[static]\nroot = "."\n', **{".hidden": "secret"})
     settled("apply")
     Path("/srv/apps/my-app/data/private").write_text("x")
     denied = ("PermissionError|200", "FileNotFoundError|200")
     assert get("/read/srv/apps") == "['blog']|200", get("/read/srv/apps")
     for path in ("/read/srv/apps/my-app/data/private", "/read/etc/rak/apps", "/read/root", "/read/etc/shadow"):
         assert get(path) in denied, f"{path}: {get(path)}"
-    for path in ("/write/srv/apps/blog/current/x", "/write/etc/x", "/write/var/lib/rak/x", "/write/srv/x"):
+    for path in ("/write/srv/apps/blog/releases/x", "/write/etc/x", "/write/var/lib/rak/x", "/write/srv/x"):
         assert get(path) in ("OSError|200", *denied), f"{path}: {get(path)}"
     assert get("/write/srv/apps/blog/data/x") == "written|200"
     Path("/tmp/outside").touch()
@@ -337,10 +354,11 @@ def isolation():
     assert real == str(120 << 20), f"limit really applied: {real!r}"
     # Static sites
     assert serves("static page|200", app="my")
-    assert "|404" in get("/.git/config", app="my")
-    os.symlink("/etc/passwd", "/srv/apps/my/releases/one/leak")
-    os.lchown("/srv/apps/my/releases/one/leak", 65534, 65534)
-    assert "root:" not in get("/leak", app="my")
+    assert "|404" in get("/.hidden", app="my")
+    os.symlink("/etc/passwd", "/root/git/my/leak")
+    commit("my", 'version = 1\n[static]\nroot = "."\n')
+    assert "links outside" in tool("deploy", "my", code=1)
+    tool("status")
     # "remove my" leaves "my-app" alone.
     tool("remove", "my", "--purge", "--yes")
     tool("status")
@@ -352,9 +370,8 @@ def isolation():
 
 def before_reboot():
     deployed()
-    tool("create", "off", "--repo", "https://example.com/x.git", "--domain", "off.test")
+    tool("create", "off", "--repo", "/root/git/off", "--domain", "off.test")
     release("off")
-    tool("apply")
     tool("stop", "off")
 
 
@@ -363,6 +380,140 @@ def after_reboot():
     settled("apply")
     assert serves("hello|200")
     assert shell("systemctl is-active app-off-web") == "inactive"
+
+
+BUILD = MANIFEST + """
+[build]
+run = "sh build.sh"
+"""
+
+
+def deployment():
+    """Build, switch, refuse a bad release, go back."""
+    commit(manifest='persist = ["data", "var/files"]\n' + BUILD, version="1", **{
+        "data/.gitkeep": "",
+        "build.sh": "set -e; id -un; ls /srv/apps/blog /srv/apps/blog/data /etc/rak 2>&1 || true; env; echo built > built\n"
+                    "ln -s /etc/shadow link; cp /bin/true tool; chmod 4777 tool || chmod 777 tool; touch private; chmod 600 private\n"})
+    tool(*CREATE)
+    Path("/etc/rak/apps/blog.env").write_text("SECRET_KEY=hunter2\n")
+    tool("apply")
+    first = tool("deploy", "blog").split()[-2]
+    again = machine(times=True)
+    assert "already deployed" in tool("deploy", "blog")
+    assert machine(times=True) == again
+    settled("apply")
+    log = Path("/var/lib/rak/apps/blog/build.log").read_text()
+    assert "app-blog" in log and "hunter2" not in log and "PermissionError" not in log, log
+    assert log.count("denied") + log.count("cannot access") == 2, f"the build saw the data or the settings:\n{log}"
+    home = Path("/srv/apps/blog/releases") / first
+    assert get("/version") == "1|200"
+    assert shell(f"stat -c '%U %a' {home}/tool {home}/private {home}/server.py") == "root 755\nroot 644\nroot 644"
+    assert shell("stat -c %a /etc/shadow") != "644"
+
+    # Data written in the code directory survives the next releases.
+    assert get(f"/write{home}/data/base") == "written|200", get(f"/write{home}/data/base")
+    assert get(f"/write{home}/var/files/one") == "written|200"
+    assert get(f"/write{home}/version") == "OSError|200"
+    second = release(manifest='persist = ["data", "var/files"]\n' + BUILD, version="2")
+    assert serves("2|200", path="/version")
+    assert get(f"/read/srv/apps/blog/releases/{second}/data/base") == "x|200"
+
+    # Identical files are stored once, and stay when the other release goes.
+    assert os.stat(home / "server.py").st_ino == os.stat(f"/srv/apps/blog/releases/{second}/server.py").st_ino
+    assert os.stat(home / "tool").st_ino == os.stat(f"/srv/apps/blog/releases/{second}/tool").st_ino
+    assert os.stat(home / "version").st_ino != os.stat(f"/srv/apps/blog/releases/{second}/version").st_ino
+
+    # Refused releases leave the running one alone, or put it back.
+    process = shell("systemctl show -P MainPID app-blog-web")
+    commit(version="3", **{"build.sh": "echo something went wrong; exit 3"})
+    commit(manifest=BUILD, version="3", **{"build.sh": "echo something went wrong; exit 3"})
+    assert "something went wrong" in tool("deploy", "blog", code=1)
+    commit(manifest=BUILD, **{"build.sh": "python3 -c 'x = bytearray(400 << 20)'"})
+    tool("set", "blog", "build_memory=64M")
+    assert "build_memory" in tool("deploy", "blog", code=1)
+    commit(manifest='persist = ["data"]\n' + MANIFEST, **{"data/seed": "x"})
+    assert "must not contain" in tool("deploy", "blog", code=1)
+    shell("rm /root/git/blog/data/seed")
+    assert process == shell("systemctl show -P MainPID app-blog-web"), "a failed build restarted the app"
+    for broken in (dict(broken="yes"), dict(broken=None, **{"server.py": "import nothing"}),
+                   dict(manifest=MANIFEST.replace("exec sleep infinity", "sleep 1; exit 1"))):
+        commit(**broken)
+        output = tool("deploy", "blog", code=1)
+        assert "refused" in output, output
+        assert "import nothing" not in broken.get("server.py", "") or "No module named 'nothing'" in output, output
+        assert serves("2|200", path="/version")
+        tool("status")
+        settled("apply")
+    assert get(f"/read/srv/apps/blog/releases/{second}/data/base") == "x|200"
+
+    # An interrupted build stops, whatever interrupted it.
+    shell("rm -f /root/git/blog/broken")
+    commit(manifest=BUILD, version="3", **{"build.sh": "sleep 60", "server.py": SERVER})
+    for interruption in (signal.SIGINT, signal.SIGKILL):
+        command = subprocess.Popen([TOOL, "deploy", "blog"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            time.sleep(0.1)
+            if shell("systemctl is-active rak-build-blog") == "activating":
+                break
+        assert "another rak command" in tool("status", code=1)
+        command.send_signal(interruption)
+        command.wait()
+        if interruption == signal.SIGINT:
+            assert shell("systemctl is-active rak-build-blog") != "activating"
+        tool("apply")
+        assert shell("systemctl is-active rak-build-blog") != "activating"
+        settled("apply")
+        assert serves("2|200", path="/version")
+
+    # Going back, and forward again.
+    third = release(version="4", broken=None)
+    fourth = release(version="5")
+    assert sorted(os.listdir("/srv/apps/blog/releases")) == sorted([third, fourth]), "two releases must be kept"
+    tool("rollback", "blog")
+    assert serves("4|200", path="/version")
+    settled("apply")
+    tool("rollback", "blog")
+    assert serves("5|200", path="/version")
+    tool("deploy", "blog", "--ref", third)
+    assert serves("4|200", path="/version")
+    tool("deploy", "blog", "--ref", "nowhere", code=1)
+
+    # A stopped app stays stopped, and its new release is checked when it starts.
+    tool("stop", "blog")
+    release(version="6", broken="yes")
+    tool("status")
+    assert "refused" in tool("start", "blog", code=1)
+    assert serves("4|200", path="/version")
+    tool("status")
+
+    key = tool("key", "blog")
+    assert key.startswith("ssh-ed25519 ") and key == tool("key", "blog")
+    assert shell("stat -c '%U %a' /etc/rak/apps/blog.key") == "root 600"
+    tool("remove", "blog", "--yes")
+    assert shell("cat /srv/removed/blog-*/data/data/base") == "x"
+    assert not Path("/etc/rak/apps/blog.key").exists()
+
+
+def small_disk():
+    """No build when the disk could fill up."""
+    shell("mkdir -p /srv; mount -t tmpfs -o size=800M tmpfs /srv")
+    commit()
+    tool(*CREATE)
+    assert "not enough disk space" in tool("deploy", "blog", code=1)
+    tool("status")
+    shell("mount -o remount,size=1200M /srv")
+    tool("deploy", "blog")
+    assert serves("hello|200")
+
+
+def first_deployment_fails():
+    commit(broken="yes")
+    tool(*CREATE)
+    tool("deploy", "blog", code=1)
+    assert serves("|503")
+    tool("status")
+    release(broken=None)
+    assert serves("hello|200")
 
 
 def interrupt(name, prepare, command, finish):
@@ -403,18 +554,52 @@ def interrupt_create():
     interrupt("create", nothing, CREATE, nothing)
 
 
-def interrupt_apply():
+def interrupt_first():
     def prepare():
+        commit(manifest='persist = ["files"]\n' + BUILD, **{"build.sh": "echo built > built"})
         tool(*CREATE)
-        release()
-    interrupt("first apply", prepare, ("apply", "blog"), lambda: get())
+    interrupt("first deployment", prepare, ("deploy", "blog"), lambda: get())
 
 
-def interrupt_update():
-    def prepare():
-        deployed()
-        release(manifest=MANIFEST.replace("process.worker", "process.other").replace("exec python3", "exec  python3"))
-    interrupt("update", prepare, ("apply", "blog"), lambda: get())
+def prepare_deploy():
+    commit(manifest='persist = ["files"]\n' + BUILD, version="1", **{"build.sh": "echo built > built"})
+    tool(*CREATE)
+    tool("deploy", "blog")
+    Path("/srv/apps/blog/data/files/base").write_text("precious")
+    commit(manifest='persist = ["files"]\n' + BUILD.replace("process.worker", "process.other"), version="2")
+
+
+def interrupt_deploy():
+    def finish():
+        assert serves("2|200", path="/version")
+        assert Path("/srv/apps/blog/data/files/base").read_text() == "precious"
+    interrupt("deploy", prepare_deploy, ("deploy", "blog"), finish)
+
+
+def interrupt_refused():
+    """Killed at any point while refusing a release, the app ends on the previous one."""
+    first, step = map(int, sys.argv[2].split("/"))
+    count = 0
+    for point in itertools.count(first, step):
+        reset()
+        prepare_deploy()
+        commit(manifest=BUILD.replace("process.worker", "process.other"), version="3", broken="yes")
+        result = subprocess.run([sys.executable, "-c", KILLER, str(point), "deploy", "blog"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode != -signal.SIGKILL:
+            assert result.returncode == 1, result.stdout
+            break
+        count += 1
+        where = result.stdout.splitlines()[-1]
+        # Fails if the new release is still on trial, succeeds if it was already put aside.
+        subprocess.run([TOOL, "apply", "blog"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        tool("status")
+        settled("apply", "blog")
+        assert serves("1|200", path="/version"), where
+        assert len(os.listdir("/srv/apps/blog/releases")) == 1, where
+        assert Path("/srv/apps/blog/data/files/base").read_text() == "precious"
+    assert count > 2
+    print(f"  refused: {count} interruptions")
 
 
 def interrupt_stop():

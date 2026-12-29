@@ -26,6 +26,26 @@ RUN_DIR = Path("/run/rak")
 HEADER = "# Managed by rak, do not edit. App: "
 
 
+# Common to the processes, the tasks and the builds.
+HARDENING = """\
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictSUIDSGID=true
+LockPersonality=true
+InaccessiblePaths=-/etc/rak
+"""
+
+
 def digest(*parts):
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
 
@@ -114,8 +134,8 @@ class EnvFile:
 class Units:
     """systemd units of the app, and whether they run the current definition."""
 
-    def __init__(self, config, manifest):
-        self.config, self.manifest = config, manifest
+    def __init__(self, config, release):
+        self.config, self.release, self.manifest = config, release, release.manifest(config)
 
     # Definitions -----------------------------------------------------------
 
@@ -147,27 +167,12 @@ Slice={self.slice}
 User={config.user}
 Group={config.user}
 UMask=0027
-WorkingDirectory={config.home}/current
+WorkingDirectory={config.releases_dir}/{self.release.current}
 Environment=HOME={config.home}/data
 Environment=DATA_DIR={config.home}/data
 {port}EnvironmentFile={config.env_path}
 ExecStart=/bin/sh -c "{escaped}"
-NoNewPrivileges=true
-CapabilityBoundingSet=
-PrivateTmp=true
-PrivateDevices=true
-ProtectSystem=strict
-ProtectHome=true
-ProtectProc=invisible
-ProtectClock=true
-ProtectControlGroups=true
-ProtectKernelLogs=true
-ProtectKernelModules=true
-ProtectKernelTunables=true
-RestrictSUIDSGID=true
-LockPersonality=true
-InaccessiblePaths=-/etc/rak
-TemporaryFileSystem={APPS_DIR}:ro
+{HARDENING}TemporaryFileSystem={APPS_DIR}:ro
 BindReadOnlyPaths={config.home}
 BindPaths={config.home}/data
 """
@@ -270,21 +275,26 @@ BindPaths={config.home}/data
         for name, text in self.outdated_files().items():
             system.write(SYSTEMD_DIR / name, text)
         system.run("systemctl", "daemon-reload")
+        starting = []
         for name in files:
             state = self.show(name)
             if name in started:
                 if state.get("UnitFileState") != "enabled":
                     system.run("systemctl", "enable", "--", name)
                 if state.get("ActiveState") != "active" or self.needs_restart(name):
+                    starting.append(name)
                     # systemd gives up on a process that keeps failing: allow a new attempt.
                     if state.get("ActiveState") == "failed":
                         system.run("systemctl", "reset-failed", "--", name)
-                    system.run("systemctl", "restart", "--", name)
             elif not name.endswith(".slice"):
                 if state.get("UnitFileState") == "enabled":
                     self.stop(name)
                 if self.config.state != "running":
                     system.run("systemctl", "stop", "--", name)
+        if starting:
+            # Two releases must never use the data at the same time.
+            system.run("systemctl", "stop", "--", *starting)
+            system.run("systemctl", "start", "--", *starting)
 
 
 class NginxCommon:
@@ -306,8 +316,8 @@ map $http_upgrade $rak_connection {
 
 
 class NginxSite:
-    def __init__(self, config, manifest):
-        self.config, self.manifest = config, manifest
+    def __init__(self, config, release):
+        self.config, self.release, self.manifest = config, release, release.manifest(config)
         self.path = SITES_DIR / f"rak-{config.name}.conf"
         # Written after a successful reload: tells whether nginx uses the current file.
         self.loaded = STATE_DIR / config.name / "nginx-loaded"
@@ -319,7 +329,7 @@ class NginxSite:
         if manifest is None or config.state == "stopped" or not (manifest.static or manifest.http):
             content = "    location / { return 503; }\n"
         elif manifest.static:
-            root = os.path.normpath(f"{config.home}/current/{manifest.static}")
+            root = os.path.normpath(f"{config.releases_dir}/{self.release.current}/{manifest.static}")
             content = f"""\
     root {root};
     index index.html;
@@ -455,7 +465,7 @@ class RemovedFiles:
 
     def drift(self):
         config = self.config
-        paths = [config.home, config.env_path, STATE_DIR / config.name]
+        paths = [config.home, config.env_path, config.key_path, STATE_DIR / config.name]
         if not any(os.path.lexists(path) for path in paths):
             return None
         if config.purge:
@@ -471,7 +481,7 @@ class RemovedFiles:
                 system.write(self.archive / "env", secrets, 0o600)
             if os.path.lexists(self.config.home / "data"):
                 system.move(self.config.home / "data", self.archive / "data")
-        for path in (self.config.home, self.config.env_path, STATE_DIR / self.config.name):
+        for path in (self.config.home, self.config.env_path, self.config.key_path, STATE_DIR / self.config.name):
             if os.path.lexists(path):
                 system.delete(path)
 
@@ -491,26 +501,71 @@ class RemovedUser:
         system.run("userdel", self.config.user)
 
 
-def resources(config, manifest):
+def build_unit(config):
+    return f"rak-build-{config.name}.service"
+
+
+class InterruptedBuild:
+    """systemd runs the builds, so one can outlive the command that started it."""
+
+    def __init__(self, config):
+        self.unit = build_unit(config)
+
+    def drift(self):
+        # Checked with the lock held: no command is waiting for this build.
+        _, state = system.query("systemctl", "is-active", "--", self.unit)
+        return "stop an interrupted build" if state in ("activating", "active", "deactivating") else None
+
+    def fix(self):
+        system.run("systemctl", "stop", "--", self.unit)
+
+
+class OldReleases:
+    """Keep the current release and the previous one. Also cleans up after an interrupted build."""
+
+    def __init__(self, config, release):
+        self.config, self.kept = config, {release.current, release.previous}
+
+    def paths(self):
+        directories = self.config.releases_dir.glob("*")
+        manifests = (self.config.state_dir / "releases").glob("*.toml")
+        # The manifest goes first: without it, a release counts as incomplete.
+        return [path for path in [*sorted(manifests), *sorted(directories)]
+                if path.name.removesuffix(".toml") not in self.kept]
+
+    def drift(self):
+        names = sorted({path.name.removesuffix(".toml") for path in self.paths()})
+        return "; ".join(f"delete the release {name}" for name in names) or None
+
+    def fix(self):
+        for path in self.paths():
+            system.delete(path)
+
+
+def resources(config, release):
     """The resources of an app, in the order in which they must be corrected."""
-    site = NginxSite(config, manifest)
+    site = NginxSite(config, release)
     if config.state == "removed":
-        return [Units(config, manifest), site, Certificates(config), RemovedFiles(config), RemovedUser(config)]
+        return [InterruptedBuild(config), Units(config, release), site, Certificates(config), RemovedFiles(config),
+                RemovedUser(config)]
     home = config.home
     return [
+        InterruptedBuild(config),
         Directory(CONFIG_DIR, 0o755),
         Directory(STATE_DIR, 0o755),
         Directory(STATE_DIR / config.name, 0o755),
+        Directory(STATE_DIR / config.name / "releases", 0o755),
         Directory(ACME_DIR, 0o755),
         User(config),
         Directory(APPS_DIR, 0o755),
         Directory(home, 0o711),
-        Directory(home / "releases", 0o711),
+        Directory(config.releases_dir, 0o711),
         Directory(home / "data", 0o700, config.user),
         EnvFile(config),
-        Units(config, manifest),
+        Units(config, release),
         NginxCommon(),
         site,
         Certificates(config),
         site,  # again, to enable HTTPS once the certificate exists
+        OldReleases(config, release),
     ]

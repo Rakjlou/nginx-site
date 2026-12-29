@@ -9,7 +9,7 @@ COPY --from=nginx /usr/sbin/nginx /usr/sbin/nginx
 COPY --from=nginx /etc/nginx /etc/nginx
 COPY --from=nginx /lib/systemd/system/nginx.service /lib/systemd/system/nginx.service
 COPY --from=nginx /usr/lib/x86_64-linux-gnu/libpcre2-8.so.0 /usr/lib/x86_64-linux-gnu/
-COPY --from=tools /usr/bin/git /usr/bin/git
+COPY --from=tools /usr/bin/git /usr/bin/ssh-keygen /usr/bin/
 COPY --from=tools /usr/lib/git-core /usr/lib/git-core
 COPY nginx.conf /etc/nginx/nginx.conf
 COPY certbot /usr/local/bin/certbot
