@@ -272,8 +272,9 @@ BindPaths={config.home}/data
                 if not name.endswith(".slice"):
                     self.stop(name)
                 system.run("systemctl", "stop", "--", name)
-                system.delete(SYSTEMD_DIR / name)
+                # The definition goes last: it is what tells an interrupted command to come back here.
                 system.delete(RUN_DIR / "units" / name)
+                system.delete(SYSTEMD_DIR / name)
         for name, text in self.outdated_files().items():
             system.write(SYSTEMD_DIR / name, text)
         system.run("systemctl", "daemon-reload")
