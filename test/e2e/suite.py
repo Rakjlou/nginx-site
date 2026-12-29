@@ -495,6 +495,113 @@ def deployment():
     assert not Path("/etc/rak/apps/blog.key").exists()
 
 
+def without_timer():
+    """Only the command under test may update: the timer still runs, but its service does nothing."""
+    shell("mkdir -p /run/systemd/system/rak-update.service.d; "
+          "printf '[Unit]\\nConditionPathExists=/nowhere\\n' > /run/systemd/system/rak-update.service.d/off.conf")
+
+
+def update(code=0):
+    return tool("update", code=code)
+
+
+def auto_update():
+    """New commits are deployed. A refused commit or a rollback waits for the next one."""
+    without_timer()
+    deployed()
+    tool("create", "two", "--repo", "/root/git/two", "--domain", "two.test", "--auto-update")
+    commit("two")
+    assert "nothing" in update(), "the first deployment must be manual"
+    commit(version="0")
+    assert "nothing" in update(), "an app that did not ask for updates was updated"
+    assert shell("systemctl is-enabled rak-update.timer; systemctl is-active rak-update.timer") == "enabled\nactive"
+    tool("remove", "two", "--purge", "--yes")
+    assert not shell("ls /etc/systemd/system | grep rak-update")
+    tool("set", "blog", "auto_update=true")
+    settled("apply")
+    update()
+    assert serves("0|200", path="/version")
+
+    second = commit(version="2")
+    assert second in update()
+    assert serves("2|200", path="/version")
+    settled("update")
+    settled("apply")
+
+    commit(version="3", broken="yes")
+    assert "refused" in update(code=1)
+    assert serves("2|200", path="/version")
+    settled("update")
+    assert "waiting for another commit" in tool("status")
+    commit(manifest="nonsense", broken=None)
+    update(code=1)
+    settled("update")
+    commit(version="4")
+    update()
+    assert serves("4|200", path="/version")
+    assert "waiting" not in tool("status")
+
+    tool("rollback", "blog")
+    settled("update")
+    assert serves("2|200", path="/version")
+    commit(version="5")
+    update()
+    assert serves("5|200", path="/version")
+    tool("deploy", "blog", "--ref", second)
+    settled("update")
+    assert serves("2|200", path="/version")
+
+    # An unreachable repository is reported, then forgotten.
+    shell("mv /root/git/blog /root/git/away")
+    update(code=1)
+    assert "search for updates failed" in tool("status")
+    shell("mv /root/git/away /root/git/blog")
+    update()
+    assert "failed" not in tool("status")
+
+    tool("stop", "blog")
+    commit(version="6")
+    assert "nothing" in update()
+    holder = subprocess.Popen(["flock", "/run/rak/engine.lock", "sleep", "2"])
+    time.sleep(0.5)
+    Path("/etc/rak/apps/blog.toml").write_text(Path("/etc/rak/apps/blog.toml").read_text().replace("stopped", "running"))
+    assert "next pass" in tool("update")
+    holder.wait()
+    tool("start", "blog")
+    update()
+    assert serves("6|200", path="/version")
+
+
+def update_timer():
+    """The real timer, without help."""
+    deployed()
+    tool("set", "blog", "auto_update=true")
+    commit(version="7")
+    for _ in range(200):
+        if get("/version") == "7|200":
+            break
+        time.sleep(1)
+    assert serves("7|200", path="/version"), shell("systemctl list-timers --all; journalctl -u rak-update -n 20")
+    # The app answers before the update has finished checking it.
+    shell("while systemctl is-active rak-update | grep -q activating; do sleep 0.2; done")
+    settled("apply")
+    # Stopping the updates also stops the build in progress, and it is tried again later.
+    commit(manifest=BUILD, version="8", **{"build.sh": "sleep 60"})
+    shell("systemctl start --no-block rak-update")
+    for _ in range(50):
+        time.sleep(0.1)
+        if shell("systemctl is-active rak-build-blog") == "activating":
+            break
+    else:
+        raise AssertionError("no build: " + shell("journalctl -u rak-update -n 20"))
+    shell("systemctl stop rak-update")
+    assert shell("systemctl is-active rak-build-blog") != "activating"
+    tool("set", "blog", "auto_update=false")
+    assert not shell("ls /etc/systemd/system | grep rak-update")
+    assert serves("7|200", path="/version")
+    settled("apply")
+
+
 def small_disk():
     """No build when the disk could fill up."""
     shell("mkdir -p /srv; mount -t tmpfs -o size=800M tmpfs /srv")
@@ -575,6 +682,30 @@ def interrupt_deploy():
         assert serves("2|200", path="/version")
         assert Path("/srv/apps/blog/data/files/base").read_text() == "precious"
     interrupt("deploy", prepare_deploy, ("deploy", "blog"), finish)
+
+
+def interrupt_update():
+    without_timer()
+
+    def prepare():
+        commit(version="1")
+        tool(*CREATE, "--auto-update")
+        tool("deploy", "blog")
+        commit(version="2")
+    interrupt("update", prepare, ("update",), lambda: get())
+
+
+def interrupt_auto_on():
+    without_timer()
+    interrupt("auto_update on", deployed, ("set", "blog", "auto_update=true"), nothing)
+
+
+def interrupt_auto_off():
+    def prepare():
+        deployed()
+        tool("set", "blog", "auto_update=true")
+    without_timer()
+    interrupt("auto_update off", prepare, ("set", "blog", "auto_update=false"), nothing)
 
 
 def interrupt_refused():

@@ -6,10 +6,11 @@ import os
 import sys
 import time
 
-from . import deploy, engine, model
-from .system import Error
+from . import deploy, engine, model, system
+from .resources import RUN_DIR
+from .system import Error, Temporary
 
-SETTINGS = ("repo", "branch", "domain", "port", "memory", "build_memory", "tls")
+SETTINGS = ("repo", "branch", "domain", "port", "memory", "build_memory", "tls", "auto_update")
 
 
 def existing(name):
@@ -64,9 +65,9 @@ def cmd_set(arguments):
             if not value.isdecimal():
                 raise Error("port must be a number")
             value = int(value)
-        elif key == "tls":
+        elif key in ("tls", "auto_update"):
             if value not in ("true", "false"):
-                raise Error("tls must be true or false")
+                raise Error(f"{key} must be true or false")
             value = value == "true"
         values[key] = value
     change(existing(arguments.app), **values)
@@ -119,7 +120,14 @@ def cmd_status(arguments):
         deployed = f", release {release.current}" if release.current else ", not deployed"
         changes = engine.plan(config)
         print(f"{config.name}: {config.state}{deployed}, {config.domain}, port {config.port}"
+              + (", automatic updates" if config.auto_update else "")
               + (f", {len(changes)} differences" if changes else ""))
+        if config.auto_update:
+            refused, problem = deploy.Attempt.load(config).error, system.read(update_problem(config))
+            if refused:
+                print(f"  last deployment failed, waiting for another commit: {refused}")
+            if problem:
+                print(f"  the last search for updates failed: {problem.strip()}")
         for item in changes:
             print(f"  to do: {item}")
         drifted.extend(changes)
@@ -128,15 +136,74 @@ def cmd_status(arguments):
 
 def cmd_deploy(arguments):
     config = deployable(arguments.app)
+    deploy_commit(config, arguments.ref or config.branch)
+
+
+def deploy_commit(config, reference, tip=""):
     report = reporter(config)
-    # Start from a sound machine, so that a later failure can only come from the new release.
-    engine.apply(config, report)
-    name = deploy.prepare(config, arguments.ref or config.branch, report)
-    if name == model.Release.load(config).current:
+    try:
+        # Start from a sound machine, so that a later failure can only come from the new release.
+        engine.apply(config, report)
+        name = deploy.prepare(config, reference, report)
+        new = name != model.Release.load(config).current
+        if new:
+            engine.switch(config, name, report)
+    except Temporary:
+        raise
+    except Error as error:
+        deploy.Attempt.record(config, tip, first_line(error))
+        raise
+    deploy.Attempt.record(config, tip)
+    if not new:
         print(f"{config.name}: {name} is already deployed")
-        return
-    engine.switch(config, name, report)
-    print(f"{config.name}: {name} deployed" + ("" if config.state == "running" else ", the app is stopped"))
+    else:
+        print(f"{config.name}: {name} deployed" + ("" if config.state == "running" else ", the app is stopped"))
+
+
+def first_line(error):
+    return str(error).partition("\n")[0]
+
+
+def update_problem(config):
+    """Why the last search for updates could not finish. Forgotten at boot."""
+    return RUN_DIR / f"update-{config.name}"
+
+
+def cmd_update(arguments):
+    """Deploy the new commits of the apps that follow their branch. Run by a timer."""
+    done = []
+
+    def update(config):
+        # The first deployment is manual: the app may still need its secrets.
+        if not config.auto_update or config.state != "running" or not model.Release.load(config).current:
+            return
+        path, problem = update_problem(config), None
+        try:
+            # Most passes stop here, without the lock.
+            tip = deploy.Repository(config).remote_tip()
+            if tip != deploy.Attempt.load(config).commit:
+                with engine.lock():
+                    # A command may have changed something in the meantime: then wait for the next pass.
+                    if model.load_config(config.name) == config and tip != deploy.Attempt.load(config).commit:
+                        done.append(config)
+                        deploy_commit(config, tip, tip)
+        except engine.Busy:
+            done.append(config)
+            print(f"{config.name}: another rak command is running, the update waits for the next pass")
+        except Temporary as error:
+            problem = first_line(error) + "\n"
+            raise
+        finally:
+            if system.read(path) != problem:
+                if problem is None:
+                    system.delete(path)
+                else:
+                    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    system.write(path, problem, 0o600)
+    code = each(model.load_configs(), update)
+    if not done and not code:
+        print("nothing to update")
+    return code
 
 
 def cmd_rollback(arguments):
@@ -144,6 +211,8 @@ def cmd_rollback(arguments):
     release = model.Release.load(config)
     if not release.previous:
         raise Error(f"{config.name} has no previous release")
+    # First, so that an automatic update never undoes this, even after an interruption.
+    deploy.Attempt.record(config)
     engine.switch(config, release.previous, reporter(config))
     print(f"{config.name}: back to {release.previous}")
 
@@ -185,7 +254,8 @@ def parser():
     def add(name, function, text, app="required"):
         command = commands.add_parser(name, help=text, description=text)
         command.set_defaults(function=function)
-        command.add_argument("app", nargs="?" if app == "optional" else None)
+        if app != "none":
+            command.add_argument("app", nargs="?" if app == "optional" else None)
         return command
 
     create = add("create", cmd_create, "Declare an app and prepare its account, nginx site and certificate.")
@@ -196,11 +266,14 @@ def parser():
     create.add_argument("--memory", help="limit for the whole app, such as 300M (default: 512M)")
     create.add_argument("--build-memory", help="limit for the build (default: 512M)")
     create.add_argument("--no-tls", dest="tls", action="store_const", const=False)
+    create.add_argument("--auto-update", action="store_const", const=True,
+                        help="after the first deployment, deploy each new commit of the branch")
     add("set", cmd_set, "Change settings, such as: set blog memory=300M").add_argument("values", nargs="+")
     add("key", cmd_key, "Show the deploy key to add to a private repository. Created if needed.")
     add("deploy", cmd_deploy, "Fetch, build and run the last commit of the branch.").add_argument(
         "--ref", help="deploy this branch, tag or commit instead")
     add("rollback", cmd_rollback, "Go back to the previous release.")
+    add("update", cmd_update, "Deploy the new commits of the apps with auto_update. Runs every two minutes.", "none")
     add("start", cmd_start, "Start an app, now and at boot.")
     add("stop", cmd_stop, "Stop an app, now and at boot.")
     add("plan", cmd_plan, "Show what apply would change.", "optional")
@@ -222,6 +295,8 @@ def main(argv=None):
             if engine.busy():
                 print("another rak command is running: some differences may be temporary")
             return arguments.function(arguments) or 0
+        if arguments.command == "update":  # takes the lock only when there is something to deploy
+            return arguments.function(arguments)
         with engine.lock():
             return arguments.function(arguments) or 0
     except KeyboardInterrupt:

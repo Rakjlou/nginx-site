@@ -4,8 +4,11 @@ Root fetches the repository into its own copy and reads the manifest there. The
 code of the app only runs as the account of the app, in a systemd sandbox.
 """
 
+import dataclasses
 import filecmp
+import json
 import os
+import re
 import shutil
 import stat
 from pathlib import Path
@@ -13,7 +16,7 @@ from pathlib import Path
 from . import system
 from .model import Release, parse_manifest, tomllib
 from .resources import APPS_DIR, HARDENING, HEADER, build_unit
-from .system import Error
+from .system import Error, Temporary
 
 MANIFEST = "rak.toml"
 RUNTIME_UNITS = Path("/run/systemd/system")
@@ -23,6 +26,7 @@ PLACEHOLDERS = {".gitkeep", ".gitignore"}
 
 def git_environment(config):
     ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/etc/rak/known_hosts"
+    ssh += " -o ConnectTimeout=20 -o ServerAliveInterval=20"
     if config.key_path.exists():
         ssh += f" -o IdentitiesOnly=yes -i {config.key_path}"
     return {**os.environ, "GIT_SSH_COMMAND": ssh, "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https:ssh:file",
@@ -55,8 +59,23 @@ class Repository:
     def fetch(self):
         if not (self.path / "HEAD").exists():
             system.run("git", "init", "-q", "--bare", str(self.path), env=self.env)
-        system.run(*self.command, "fetch", "-q", "--prune", "--no-write-fetch-head", "--", self.config.repo,
-                   "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*", env=self.env)
+        try:
+            system.run(*self.command, "fetch", "-q", "--prune", "--no-write-fetch-head", "--", self.config.repo,
+                       "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*", env=self.env)
+        except Error as error:
+            raise Temporary(str(error)) from None
+
+    def remote_tip(self):
+        """Last commit of the followed branch, asked to the remote repository without fetching anything."""
+        reference = f"refs/heads/{self.config.branch}"
+        code, output = system.query("timeout", "60", *self.command, "ls-remote", "--", self.config.repo, reference,
+                                    env=self.env)
+        if code:
+            raise Temporary(f"cannot read {self.config.repo}: {output or 'no answer'}")
+        found = re.search(rf"^([0-9a-f]{{40,64}})\t{re.escape(reference)}$", output, re.MULTILINE)
+        if not found:
+            raise Temporary(f"the branch {self.config.branch} does not exist in {self.config.repo}")
+        return found[1]
 
     def query(self, *arguments):
         return system.query(*self.command, *arguments, env=self.env)
@@ -85,6 +104,39 @@ class Repository:
         """Write the files as the app, so that nothing in the archive can reach outside."""
         system.pipe([*self.command, "archive", "--format=tar", commit],
                     ["runuser", "-u", self.config.user, "--", "tar", "-x", "-C", str(directory)], env=self.env)
+
+
+@dataclasses.dataclass
+class Attempt:
+    """Last commit of the followed branch that was dealt with, whatever the outcome.
+
+    Automatic updates wait for another commit, so that a refused commit is not
+    tried in a loop and a rollback is not undone.
+    """
+
+    commit: str = ""
+    error: str = ""
+
+    @staticmethod
+    def path(config):
+        return config.state_dir / "attempt.json"
+
+    @classmethod
+    def load(cls, config):
+        text = system.read(cls.path(config))
+        return cls() if text is None else cls(**json.loads(text))
+
+    @classmethod
+    def record(cls, config, commit="", error=""):
+        if not config.auto_update:
+            return
+        if not commit:
+            code, commit = Repository(config).query("rev-parse", "--verify", "-q", f"refs/heads/{config.branch}")
+            if code:
+                return
+        attempt = cls(commit, error)
+        if attempt != cls.load(config):
+            system.write(cls.path(config), json.dumps(dataclasses.asdict(attempt)) + "\n", 0o600)
 
 
 def prepare(config, reference, report):
@@ -129,7 +181,7 @@ def check_space(releases):
     needed = MARGIN + max(MARGIN, largest * 3 // 2)
     free = shutil.disk_usage(APPS_DIR).free
     if free < needed:
-        raise Error(f"not enough disk space to build: {megabytes(free)} free, {megabytes(needed)} needed")
+        raise Temporary(f"not enough disk space to build: {megabytes(free)} free, {megabytes(needed)} needed")
 
 
 def megabytes(size):

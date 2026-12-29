@@ -47,6 +47,7 @@ class Config:
     memory: str = "512M"
     build_memory: str = "512M"
     tls: bool = True
+    auto_update: bool = False
     state: str = "running"
     # Set by "remove", so that an interrupted removal resumes with the same choices.
     purge: bool = False

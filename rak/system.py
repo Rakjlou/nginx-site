@@ -11,6 +11,10 @@ class Error(Exception):
     """A problem to report to the user without a traceback."""
 
 
+class Temporary(Error):
+    """A problem that says nothing about the app: worth trying again later."""
+
+
 def checkpoint(label):
     """Called before each change. Tests replace it to simulate a crash there."""
 
