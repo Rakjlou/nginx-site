@@ -5,7 +5,7 @@ import json
 import re
 import tomllib
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import system
 from .system import Error
@@ -45,6 +45,7 @@ class Config:
     port: int
     branch: str = "main"
     memory: str = "512M"
+    build_memory: str = "512M"
     tls: bool = True
     state: str = "running"
     # Set by "remove", so that an interrupted removal resumes with the same choices.
@@ -65,7 +66,8 @@ class Config:
                 f"{where}invalid branch")
         require(DOMAIN.fullmatch(self.domain), f"{where}invalid domain: {self.domain!r}")
         require(1024 <= self.port <= 65535, f"{where}port must be between 1024 and 65535")
-        require(re.fullmatch(r"[1-9][0-9]*[MG]", self.memory), f"{where}memory must look like 300M or 1G")
+        for item in ("memory", "build_memory"):
+            require(re.fullmatch(r"[1-9][0-9]*[MG]", getattr(self, item)), f"{where}{item} must look like 300M or 1G")
         require(self.state in STATES, f"{where}state must be one of {', '.join(STATES)}")
         require(re.fullmatch(r"[a-z0-9-]*", self.archive), f"{where}invalid archive name")
 
@@ -78,8 +80,17 @@ class Config:
         return CONFIG_DIR / f"{self.name}.env"
 
     @property
-    def manifest_path(self):
-        return STATE_DIR / self.name / "manifest.toml"
+    def key_path(self):
+        """Optional SSH deploy key, used by root to fetch a private repository."""
+        return CONFIG_DIR / f"{self.name}.key"
+
+    @property
+    def state_dir(self):
+        return STATE_DIR / self.name
+
+    @property
+    def releases_dir(self):
+        return self.home / "releases"
 
     @property
     def home(self):
@@ -111,6 +122,46 @@ class Manifest:
     http: str = ""  # name of the process that receives PORT
     tasks: dict = field(default_factory=dict)  # name -> (command, schedule)
     static: str = ""
+    build: str = ""
+    persist: list = field(default_factory=list)  # directories of the repository kept between releases
+    health: str = ""  # path that must answer 2xx or 3xx
+    timeout: int = 30
+
+
+@dataclass
+class Release:
+    """Which release the app must run. Written in one step, so a switch is never half done."""
+
+    current: str = ""
+    previous: str = ""
+    # The current release has not proved that it works. "previous" replaces it if it does not.
+    trial: bool = False
+
+    @staticmethod
+    def path(config):
+        return config.state_dir / "release.json"
+
+    @classmethod
+    def load(cls, config):
+        text = system.read(cls.path(config))
+        return cls() if text is None else cls(**json.loads(text))
+
+    def save(self, config):
+        system.write(self.path(config), json.dumps(dataclasses.asdict(self)) + "\n")
+
+    @staticmethod
+    def manifest_path(config, name):
+        """Root-owned copy of the manifest. Exists only once the release is complete."""
+        return config.state_dir / "releases" / f"{name}.toml"
+
+    def manifest(self, config):
+        """The manifest of the current release, or None before the first deployment."""
+        if not self.current:
+            return None
+        path = self.manifest_path(config, self.current)
+        data = parse_toml(path)
+        require(data is not None, f"{path} is missing")
+        return parse_manifest(data, str(path))
 
 
 def parse_toml(path):
@@ -152,7 +203,7 @@ def check_command(value, where):
 
 
 def parse_manifest(data, where):
-    check_keys(data, {"version", "process", "task", "static"}, where)
+    check_keys(data, {"version", "build", "persist", "process", "task", "static", "health"}, where)
     require(data.get("version") == 1, f"{where}: version must be 1")
     manifest = Manifest()
     processes, tasks = data.get("process", {}), data.get("task", {})
@@ -185,10 +236,29 @@ def parse_manifest(data, where):
         manifest.static = root
     require(not (manifest.static and manifest.http), f"{where}: choose either static or an http process")
     require(manifest.static or processes or tasks, f"{where}: nothing to run or serve")
+    if "build" in data:
+        check_keys(data["build"], {"run"}, f"{where}: build")
+        manifest.build = check_command(data["build"].get("run"), f"{where}: build")
+    if "health" in data:
+        check_keys(data["health"], {"path", "timeout"}, f"{where}: health")
+        require(manifest.http, f"{where}: health needs a process with http = true")
+        path, timeout = data["health"].get("path"), data["health"].get("timeout", 30)
+        require(isinstance(path, str) and re.fullmatch(r"/[!-~]*", path), f"{where}: health.path must start with /")
+        require(type(timeout) is int and 1 <= timeout <= 600, f"{where}: health.timeout must be 1 to 600 seconds")
+        manifest.health, manifest.timeout = path, timeout
+    manifest.persist = check_persist(data.get("persist", []), where)
     return manifest
 
 
-def load_manifest(config):
-    """Return the manifest of the deployed release, or None before the first deployment."""
-    data = parse_toml(config.manifest_path)
-    return None if data is None else parse_manifest(data, str(config.manifest_path))
+def check_persist(paths, where):
+    require(isinstance(paths, list), f"{where}: persist must be a list of directories")
+    for path in paths:
+        require(isinstance(path, str) and re.fullmatch(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*", path)
+                and not {".", "..", ".git"} & set(path.split("/")),
+                f"{where}: persist: {path!r} must be a directory inside the repository")
+    for path in paths:
+        others = list(paths)
+        others.remove(path)
+        require(not any(PurePosixPath(other).is_relative_to(path) for other in others),
+                f"{where}: persist: {path} is listed twice or contains another entry")
+    return paths

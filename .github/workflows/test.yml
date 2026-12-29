@@ -9,6 +9,14 @@ jobs:
   e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scenarios:
+          - lifecycle refusals isolation deployment first_deployment_fails small_disk reboot
+          - interrupt_create interrupt_stop:{1,2}/2 interrupt_domain:{1,2}/2 interrupt_first:{1,2,3}/3
+          - interrupt_remove:{1,2,3}/3 interrupt_archive:{1,2,3}/3
+          - interrupt_deploy:{1,2,3,4}/4 interrupt_refused:{1,2,3,4}/4
     steps:
       - uses: actions/checkout@v4
-      - run: test/e2e/run.sh
+      - run: test/e2e/run.sh ${{ matrix.scenarios }}

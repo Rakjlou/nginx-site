@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -14,18 +15,34 @@ def checkpoint(label):
     """Called before each change. Tests replace it to simulate a crash there."""
 
 
-def query(*command):
+def query(*command, env=None):
     """Run a read-only command. Return (exit code, output)."""
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", env=env)
+    except FileNotFoundError:
+        raise Error(f"{command[0]} is not installed") from None
     return result.returncode, result.stdout.strip()
 
 
-def run(*command):
+def run(*command, env=None):
     """Run a command that changes the machine."""
     checkpoint(" ".join(command))
-    code, output = query(*command)
+    code, output = query(*command, env=env)
     if code:
         raise Error(f"command failed ({code}): {' '.join(command)}\n{output}")
+
+
+def pipe(producer, consumer, env=None):
+    """Run "producer | consumer" and require both to succeed."""
+    checkpoint(f"{' '.join(producer)} | {' '.join(consumer)}")
+    with tempfile.TemporaryFile() as errors:
+        source = subprocess.Popen(producer, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, env=env)
+        target = subprocess.run(consumer, stdin=source.stdout, stdout=errors, stderr=errors)
+        source.stdout.close()
+        if source.wait() or target.returncode:
+            errors.seek(0)
+            raise Error(f"command failed: {' '.join(producer)}\n{errors.read().decode(errors='replace').strip()}")
 
 
 def write(path, content, mode=0o644):

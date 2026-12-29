@@ -3,9 +3,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 image=rak-e2e
+# Most of the time is spent waiting for systemd.
+parallel=${PARALLEL:-$(($(nproc) * 2))}
+trap 'docker ps -aq --filter "name=^$image-$$-" | xargs -r docker rm -f >/dev/null' EXIT
 scenarios=("$@")
-[[ $# -gt 0 ]] || scenarios=(lifecycle refusals isolation reboot interrupt_create interrupt_apply
-    interrupt_update interrupt_stop interrupt_domain interrupt_remove:{1,2}/2 interrupt_archive:{1,2}/2)
+[[ $# -gt 0 ]] || scenarios=(lifecycle refusals isolation deployment first_deployment_fails small_disk reboot
+    interrupt_create interrupt_stop:{1,2}/2 interrupt_domain:{1,2}/2 interrupt_remove:{1,2,3}/3
+    interrupt_archive:{1,2,3}/3 interrupt_first:{1,2,3}/3 interrupt_deploy:{1,2,3,4}/4 interrupt_refused:{1,2,3,4}/4)
 sh build.sh >/dev/null
 docker build -q -t "$image" test/e2e >/dev/null
 
@@ -32,7 +36,10 @@ ready() {
 }
 
 jobs=()
-for scenario in "${scenarios[@]}"; do machine "$scenario" & jobs+=($!); done
+for scenario in "${scenarios[@]}"; do
+    while (($(jobs -rp | wc -l) >= parallel)); do sleep 0.2; done
+    machine "$scenario" & jobs+=($!)
+done
 failed=0
 for job in "${jobs[@]}"; do wait "$job" || failed=1; done
 exit "$failed"
