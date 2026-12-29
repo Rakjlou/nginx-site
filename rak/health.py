@@ -2,6 +2,7 @@
 
 import http.client
 import socket
+import subprocess
 import time
 
 from . import system
@@ -64,7 +65,8 @@ def logs(config, release):
     """Last lines written by the processes, to explain a failure."""
     text = ""
     for name in started_processes(config, release):
-        code, output = system.query("journalctl", "--no-pager", "-q", "-o", "cat", "-n", "15", "-u", name)
+        code, output = system.query("journalctl", "--no-pager", "-q", "-o", "cat", "-n", "15", "-u", name,
+                                    errors=subprocess.DEVNULL)
         if code == 0 and output:
             text += f"\nLast lines of {name}:\n{output}"
     return text

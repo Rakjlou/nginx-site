@@ -126,8 +126,9 @@ def apply(config, report=print):
             health.check(config, release)
         except Error as error:
             return roll_back(config, release, error, report)
-        release.trial = False
+        release.trial, release.older = False, ""
         release.save(config)
+        converge(config, release, report)  # deletes the release that is no longer kept
         return 1
     count = converge(config, release, report)
     if config.state == "removed":
@@ -143,7 +144,7 @@ def roll_back(config, failed, error, report):
         report(f"the release {failed.current} does not work and there is no previous one")
     logs = health.logs(config, failed)
     # Nothing to fall back on if this one fails too, so it is not on trial.
-    release = Release(current=failed.previous)
+    release = Release(current=failed.previous, previous=failed.older)
     release.save(config)
     message = f"the release {failed.current} was refused: {error}{logs}"
     try:
@@ -158,8 +159,9 @@ def roll_back(config, failed, error, report):
 def switch(config, name, report=print):
     """Run another complete release, on trial until it has proved that it works."""
     release = Release.load(config)
-    # A release that never proved itself is no fallback: keep the one before it.
-    previous = release.previous if release.trial else release.current
     if name != release.current:
-        Release(current=name, previous=previous if previous != name else "", trial=True).save(config)
+        # A release that never proved itself is no fallback: keep the ones before it.
+        proved = [other for other in release.kept if other != name and not (release.trial and other == release.current)]
+        previous, older = (*proved, "", "")[:2]
+        Release(current=name, previous=previous, trial=True, older=older).save(config)
     return apply(config, report)
