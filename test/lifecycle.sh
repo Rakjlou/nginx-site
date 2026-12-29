@@ -18,6 +18,18 @@ exec "$@"
 EOF
 cat > "$WORK/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
+if [[ "$1" == show ]]; then
+  # Read-only: "show -p <property> --value -- <unit>"
+  case "$3:$6" in
+    FragmentPath:ssh.service) echo /usr/lib/systemd/system/ssh.service ;;
+    LoadState:cron.service) echo loaded ;;
+    LoadState:*) echo not-found ;;
+    FragmentPath:*.mount) echo /run/systemd/generator/x.mount ;;
+    Where:inside.mount) echo "$TEST_WORK/projects/demo/data" ;;
+    Where:*) echo /srv ;;
+  esac
+  exit 0
+fi
 printf 'SYSTEMCTL %s\n' "$*" >> "$TEST_TRACE"
 case "$1" in
   is-active) [[ "${TEST_ACTIVE:-false}" == true ]] ;;
@@ -40,7 +52,9 @@ cat > "$WORK/driver" <<'EOF'
 set -euo pipefail
 source "$TEST_SCRIPT"
 PROJECTS_DIR="$TEST_WORK/projects"
-project_exists() { [[ -d "$PROJECTS_DIR/$1" ]]; }
+REGISTRY_DIR="$TEST_WORK/registry"
+LOCK_DIR="$TEST_WORK/lock"
+is_managed_project() { validate_project_name "$1" && [[ -d "$PROJECTS_DIR/$1" ]]; }
 cmd_app "$@"
 EOF
 
@@ -82,7 +96,7 @@ invoke fail 'install refuses a running application before invoking its recipe' e
 reject_trace 'HOOK install'
 invoke ok 'dry run does not execute hooks or service changes' bash "$WORK/driver" install demo --dry-run
 [[ ! -s "$TEST_TRACE" ]]
-exec {test_lock}>"$WORK/projects/demo/config/manage.lock"
+exec {test_lock}>"$WORK/lock/demo.lock"
 flock -n "$test_lock"
 invoke fail 'concurrent management commands are rejected' bash "$WORK/driver" install demo
 [[ ! -s "$TEST_TRACE" ]]
@@ -109,6 +123,17 @@ for filter in '.version=2' '.hooks.install="nobody"' '.script="../outside.sh"' '
     invoke fail "reject invalid manifest: $filter" bash "$WORK/driver" install demo
     [[ ! -s "$TEST_TRACE" ]]
 done
+
+# Units a repository must not control
+mkdir -p "$WORK/projects/other" "$WORK/registry"
+printf 'shared-worker.service\n' > "$WORK/registry/other"
+for unit in ssh.service other.service shared-worker.service outside.mount; do
+    jq --arg unit "$unit" '.units=[$unit]' "$WORK/manifest" > "$SITE/nginx-site.json"
+    invoke fail "reject a unit the project does not own: $unit" bash "$WORK/driver" stop demo
+    [[ ! -s "$TEST_TRACE" ]]
+done
+jq '.units=["inside.mount"]' "$WORK/manifest" > "$SITE/nginx-site.json"
+invoke ok 'accept a volume mounted inside the project home' bash "$WORK/driver" stop demo
 cat "$WORK/manifest" "$WORK/manifest" > "$SITE/nginx-site.json"
 invoke fail 'reject multiple JSON documents' bash "$WORK/driver" install demo
 [[ ! -s "$TEST_TRACE" ]]
@@ -140,6 +165,8 @@ invoke fail 'missing verified host file is rejected before provisioning' bash "$
 [[ ! -s "$TEST_TRACE" ]]
 invoke fail 'application repository name must also be a valid subdomain' env TEST_CREATE_REPO=git@github.com:owner/bad_name.git bash "$WORK/create-driver"
 [[ ! -s "$TEST_TRACE" ]]
+invoke fail 'application name must not replace a system unit' env TEST_CREATE_REPO=git@github.com:owner/cron.git bash "$WORK/create-driver"
+grep -Fq 'cron.service already exists' "$WORK/output"
 cat > "$WORK/static-create-driver" <<'EOF'
 set -euo pipefail
 source "$TEST_SCRIPT"
@@ -156,7 +183,7 @@ cat > "$WORK/legacy-driver" <<'EOF'
 set -euo pipefail
 source "$TEST_SCRIPT"
 SYSTEMD_DIR="$TEST_WORK/no-services"
-project_exists() { return 0; }
+is_managed_project() { return 0; }
 cmd_start legacy
 EOF
 invoke ok 'legacy static sites retain their start workflow' bash "$WORK/legacy-driver"

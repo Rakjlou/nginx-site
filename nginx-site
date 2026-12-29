@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # nginx-site - Manage nginx-based websites with dedicated system users
-# Version: 1.1.0
+# Version: 1.2.0
 
 set -euo pipefail
 
@@ -13,6 +13,11 @@ PORT_RANGE_START=3000
 PORT_RANGE_END=4000
 DRY_RUN=false
 PROJECTS_DIR="/home"
+# Root-owned state. Nothing here may be writable by a project user.
+REGISTRY_DIR="/var/lib/nginx-site/projects"
+LOCK_DIR="/run/nginx-site"
+# Group of the nginx workers (Debian/Ubuntu default)
+NGINX_GROUP="www-data"
 CLONE_IDENTITY=""
 CLONE_KNOWN_HOSTS=""
 
@@ -135,6 +140,30 @@ load_app_manifest() {
             print_error "Invalid systemd unit: $unit"; return 1;
         }
     done
+    for unit in "${APP_UNITS[@]}"; do
+        validate_unit_owner "$project" "$unit" || return 1
+    done
+}
+
+# The manifest comes from the repository, so a declared unit may belong to the
+# system or to another project. Accept units that are not installed yet, those
+# in SYSTEMD_DIR, and volumes mounted (from fstab) inside the project's home.
+validate_unit_owner() {
+    local project="$1" unit="$2" fragment where owner
+    owner=$(grep -lFxs -- "$unit" "$REGISTRY_DIR"/* | grep -vFx -- "$REGISTRY_DIR/$project" || true)
+    if [[ -z "$owner" && "$unit" != "$project.service" && "$unit" == *.service ]] &&
+        is_managed_project "${unit%.service}"; then
+        owner="${unit%.service}"
+    fi
+    [[ -z "$owner" ]] || { print_error "Unit $unit belongs to another project: ${owner##*/}"; return 1; }
+    fragment=$(systemctl show -p FragmentPath --value -- "$unit") || return 1
+    [[ -z "$fragment" || "$fragment" == "$SYSTEMD_DIR/"* ]] && return 0
+    if [[ "$unit" == *.mount ]]; then
+        where=$(systemctl show -p Where --value -- "$unit") || return 1
+        [[ "$where" == "$PROJECTS_DIR/$project/"* ]] && return 0
+    fi
+    print_error "Unit $unit belongs to the system ($fragment), not to $project"
+    return 1
 }
 
 run_app_hook() {
@@ -179,14 +208,14 @@ cmd_app() {
     done
     [[ -n "$project" ]] || { print_error "Usage: nginx-site $action <project> [--dry-run]"; return 1; }
     validate_project_name "$project"
-    project_exists "$project" || { print_error "Project does not exist: $project"; return 1; }
+    require_managed_project "$project"
     load_app_manifest "$project"
     home="$PROJECTS_DIR/$project"
     if [[ "$DRY_RUN" != true && "$action" =~ ^(install|update|start|stop|restart)$ ]]; then
         # Serialize mutations, including Git updates, for each application.
-        exec {app_lock}>"$home/config/manage.lock"
-        flock -n "$app_lock" || { print_error "Another management command is running"; return 1; }
+        lock_project "$project"
     fi
+    if [[ "$action" =~ ^(install|start|restart)$ ]]; then register_project "$project" "$project.service" "${APP_UNITS[@]}"; fi
     case "$action" in
         install)
             if [[ "$DRY_RUN" != true ]]; then
@@ -243,6 +272,7 @@ cmd_app() {
             run_cmd sudo -u "$project" -H git -C "$site" merge --ff-only "$upstream"
             # A newer revision may change hooks and its set of units.
             load_app_manifest "$project"
+            register_project "$project" "$project.service" "${APP_UNITS[@]}"
             run_app_hook "$project" update
             run_cmd systemctl daemon-reload
             for unit in "${old_units[@]}"; do
@@ -264,6 +294,108 @@ project_exists() {
     user_exists "$1"
 }
 
+# A Unix account alone is not a project: it could be an administrator or a
+# system service. Require evidence that only root can have created.
+is_managed_project() {
+    local project="$1" home="$PROJECTS_DIR/$1" entry uid account_home
+    validate_project_name "$project" >/dev/null || return 1
+    entry=$(getent passwd "$project") || return 1
+    IFS=: read -r _ _ uid _ _ account_home _ <<< "$entry"
+    [[ "$uid" != 0 && "$account_home" == "$home" ]] || return 1
+    [[ -f "$REGISTRY_DIR/$project" ]] && return 0
+    # Projects created before the registry existed.
+    [[ "$(readlink -- "$SITES_ENABLED_DIR/$project" 2>/dev/null)" == "$home/config/nginx.conf" ]] && return 0
+    grep -Fqsx -- "WorkingDirectory=$home/site" "$SYSTEMD_DIR/$project.service"
+}
+
+require_managed_project() {
+    is_managed_project "$1" || {
+        print_error "Not a project managed by nginx-site: $1"
+        return 1
+    }
+}
+
+# One file per project, named after it, listing the units it owns (one per line).
+# Without unit arguments an existing list is kept.
+register_project() {
+    local project="$1"
+    shift
+    run_cmd install -d -m 0755 "$REGISTRY_DIR"
+    if [[ "$DRY_RUN" == true ]]; then
+        print_dry_run "Record $project in $REGISTRY_DIR: $*"
+    elif [[ $# -eq 0 ]]; then
+        touch -- "$REGISTRY_DIR/$project"
+    else
+        printf '%s\n' "$@" | sort -u > "$REGISTRY_DIR/$project"
+    fi
+}
+
+# Creation must never take over a name already used outside nginx-site.
+require_free_name() {
+    local project="$1" type="$2" path state
+    for path in "$SITES_ENABLED_DIR/$project" "$PROJECTS_DIR/$project"; do
+        [[ ! -e "$path" && ! -L "$path" ]] || { print_error "Already exists: $path"; return 1; }
+    done
+    if [[ "$type" == app ]]; then
+        state=$(systemctl show -p LoadState --value -- "$project.service") || return 1
+        [[ "$state" == not-found ]] || {
+            print_error "A systemd unit named $project.service already exists; rename the repository"
+            return 1
+        }
+    fi
+}
+
+# The lock lives outside the project's home: root must not open for writing a
+# path that the project user could have replaced with a symlink.
+lock_project() {
+    install -d -m 0755 "$LOCK_DIR"
+    exec {app_lock}>"$LOCK_DIR/$1.lock"
+    flock -n "$app_lock" || { print_error "Another management command is running"; return 1; }
+}
+
+# Hand one path to its final owner without following links. The parent directory
+# must already be protected, so the path cannot be swapped after the check.
+protect_path() {
+    local owner="$1" mode="$2" path="$3"
+    if [[ "$DRY_RUN" != true ]]; then
+        [[ -e "$path" || -L "$path" ]] || return 0
+    fi
+    run_cmd chown -h -- "$owner" "$path"
+    if [[ "$DRY_RUN" != true ]]; then
+        if [[ -L "$path" ]] || [[ -f "$path" && "$(stat -c %h -- "$path")" != 1 ]]; then
+            print_error "Refusing a link where root expects its own file: $path"
+            return 1
+        fi
+    fi
+    run_cmd chmod -- "$mode" "$path"
+}
+
+# Root (nginx, systemd, certbot) reads config/ and writes logs/, so the project
+# user must not be able to replace anything there. Sticky, root-owned directories
+# still let it create and manage its own files in its home and in config/.
+protect_project() {
+    local project="$1" home="$PROJECTS_DIR/$1" links
+    run_cmd chown "root:$project" "$home"
+    run_cmd chmod 1771 "$home"
+    protect_path "root:$project" 1770 "$home/config"
+    protect_path root:root 644 "$home/config/nginx.conf"
+    protect_path "root:$project" 640 "$home/config/.env"
+    protect_path "root:$project" 640 "$home/config/nginx-site.json"
+    protect_path root:root 755 "$home/config/nginx.d"
+    protect_path "root:$NGINX_GROUP" 750 "$home/logs"
+    if [[ "$DRY_RUN" != true ]]; then
+        links=$(find "$home/config/nginx.d" "$home/logs" \( -type l -o -type f -links +1 \) -print)
+        [[ -z "$links" ]] || { print_error "Refusing links in root-managed directories: $links"; return 1; }
+    fi
+    run_cmd chown -hR root:root "$home/config/nginx.d"
+    run_cmd chmod -R go-w "$home/config/nginx.d"
+    run_cmd chown -hR "root:$NGINX_GROUP" "$home/logs"
+    # Only nginx and the project itself can enter the checkout. The project owns
+    # it, so chmod runs as the project: root must not follow a swapped path.
+    run_cmd chown -h "$project:$NGINX_GROUP" "$home/site"
+    run_cmd sudo -u "$project" chmod 750 "$home/site"
+}
+
 # Get project type (static or app)
 get_project_type() {
     local project="$1"
@@ -276,11 +408,21 @@ get_project_type() {
     fi
 }
 
+# Ports that are listening now, plus those assigned to projects that may be stopped
+list_used_ports() {
+    local listening
+    listening=$(ss -Htln) || { print_error "Cannot list listening ports (ss)" >&2; return 1; }
+    awk '{ sub(/.*:/, "", $4); print $4 }' <<< "$listening"
+    grep -hoPs '^\s*proxy_pass\s+https?://(127\.0\.0\.1|localhost|\[::1\]):\K[0-9]+' "$SITES_ENABLED_DIR"/* || true
+    grep -hoPs '^\s*(export\s+)?PORT=["\x27]?\K[0-9]+' "$PROJECTS_DIR"/*/config/.env || true
+}
+
 # Find available port in range
 find_available_port() {
-    local port
-    for port in $(seq $PORT_RANGE_START $PORT_RANGE_END); do
-        if ! ss -tlnp 2>/dev/null | grep -q ":${port} "; then
+    local port used
+    used=$(list_used_ports) || return 1
+    for ((port = PORT_RANGE_START; port <= PORT_RANGE_END; port++)); do
+        if ! grep -qx "$port" <<< "$used"; then
             echo "$port"
             return 0
         fi
@@ -299,15 +441,18 @@ server {
     listen [::]:80;
     server_name ${domain};
 
-    root /home/${project}/site;
+    root ${PROJECTS_DIR}/${project}/site;
     index index.html;
+
+    # Never publish .git, .env and other hidden files
+    location ~ /\\.(?!well-known/) { return 404; }
 
     location / {
         try_files \$uri \$uri/ \$uri.html =404;
     }
 
-    access_log /home/${project}/logs/access.log;
-    error_log /home/${project}/logs/error.log;
+    access_log ${PROJECTS_DIR}/${project}/logs/access.log;
+    error_log ${PROJECTS_DIR}/${project}/logs/error.log;
 }
 EOF
 }
@@ -324,7 +469,7 @@ server {
     listen [::]:80;
     server_name ${domain};
 
-    include /home/${project}/config/nginx.d/*.conf;
+    include ${PROJECTS_DIR}/${project}/config/nginx.d/*.conf;
 
     location / {
         proxy_pass http://127.0.0.1:${port};
@@ -342,8 +487,8 @@ server {
         client_max_body_size 100M;
     }
 
-    access_log /home/${project}/logs/access.log;
-    error_log /home/${project}/logs/error.log;
+    access_log ${PROJECTS_DIR}/${project}/logs/access.log;
+    error_log ${PROJECTS_DIR}/${project}/logs/error.log;
 }
 EOF
 }
@@ -360,12 +505,14 @@ After=network.target
 
 [Service]
 ExecStart=${command}
-WorkingDirectory=/home/${project}/site
-EnvironmentFile=/home/${project}/config/.env
+WorkingDirectory=${PROJECTS_DIR}/${project}/site
+EnvironmentFile=${PROJECTS_DIR}/${project}/config/.env
 User=${project}
 Group=${project}
 Restart=always
 RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
 StandardOutput=journal
 StandardError=journal
 
@@ -377,7 +524,7 @@ EOF
 # Create project directory structure
 create_directory_structure() {
     local project="$1"
-    local home_dir="/home/${project}"
+    local home_dir="${PROJECTS_DIR}/${project}"
 
     print_info "Creating directory structure at ${home_dir}"
 
@@ -390,12 +537,12 @@ create_directory_structure() {
 clone_repository() {
     local project="$1"
     local repo_url="$2"
-    local site_dir="/home/${project}/site"
+    local site_dir="${PROJECTS_DIR}/${project}/site"
 
     print_info "Cloning repository: ${repo_url}"
 
     if [[ -n "$CLONE_IDENTITY" ]]; then
-        local ssh_dir="/home/$project/.ssh"
+        local ssh_dir="$PROJECTS_DIR/$project/.ssh"
         run_cmd install -d -m 0700 -o "$project" -g "$project" "$ssh_dir"
         run_cmd install -m 0600 -o "$project" -g "$project" -- "$CLONE_IDENTITY" "$ssh_dir/id_ed25519"
         run_cmd install -m 0600 -o "$project" -g "$project" -- "$CLONE_KNOWN_HOSTS" "$ssh_dir/known_hosts"
@@ -427,23 +574,23 @@ display_creation_summary() {
     print_success "Project '${project}' created successfully!"
     echo ""
     echo "Created files:"
-    echo "  - /home/${project}/config/nginx.conf"
+    echo "  - ${PROJECTS_DIR}/${project}/config/nginx.conf"
     echo "  - /etc/nginx/sites-enabled/${project} (symlink)"
 
     if [[ "$site_type" == "app" ]]; then
         echo "  - /etc/systemd/system/${project}.service"
-        echo "  - /home/${project}/config/.env"
+        echo "  - ${PROJECTS_DIR}/${project}/config/.env"
     fi
 
     echo ""
     echo "Next steps:"
 
     if [[ "$site_type" == "app" ]]; then
-        echo "  1. Edit /home/${project}/config/.env to add environment variables"
-        echo "  2. Install application dependencies in /home/${project}/site"
+        echo "  1. Edit ${PROJECTS_DIR}/${project}/config/.env to add environment variables"
+        echo "  2. Install application dependencies in ${PROJECTS_DIR}/${project}/site"
         echo "  3. Run: nginx-site start ${project}"
     else
-        echo "  1. Ensure static files are in /home/${project}/site"
+        echo "  1. Ensure static files are in ${PROJECTS_DIR}/${project}/site"
         echo "  2. Run: nginx-site start ${project}"
     fi
 
@@ -514,6 +661,7 @@ cmd_create_static() {
         print_error "Project '${project}' already exists (user exists)"
         exit 1
     fi
+    require_free_name "$project" static
 
     # Confirmation
     echo ""
@@ -535,7 +683,8 @@ cmd_create_static() {
 
     # Create system user
     print_info "Creating system user: ${project}"
-    run_cmd useradd -r -m -d "/home/${project}" -s /bin/bash "$project"
+    run_cmd useradd -r -m -d "${PROJECTS_DIR}/${project}" -s /bin/bash "$project"
+    register_project "$project"
 
     # Create directory structure
     create_directory_structure "$project"
@@ -545,7 +694,7 @@ cmd_create_static() {
 
     # Generate nginx configuration
     print_info "Generating nginx configuration"
-    local nginx_config="/home/${project}/config/nginx.conf"
+    local nginx_config="${PROJECTS_DIR}/${project}/config/nginx.conf"
 
     if [[ "$DRY_RUN" == "true" ]]; then
         print_dry_run "Would write to ${nginx_config}:"
@@ -554,8 +703,9 @@ cmd_create_static() {
         echo "---"
     else
         generate_static_nginx_config "$domain" "$project" > "$nginx_config"
-        chown "${project}:${project}" "$nginx_config"
     fi
+
+    protect_project "$project"
 
     # Symlink nginx config
     print_info "Symlinking nginx configuration"
@@ -640,7 +790,7 @@ cmd_create_app() {
     # Auto-detect port if not provided
     if [[ -z "$port" ]]; then
         print_info "No port specified, auto-detecting available port..."
-        port=$(find_available_port)
+        port=$(find_available_port) || port=""
         if [[ -z "$port" ]]; then
             print_error "No available ports found in range ${PORT_RANGE_START}-${PORT_RANGE_END}"
             exit 1
@@ -652,7 +802,13 @@ cmd_create_app() {
     validate_project_name "$project"
     validate_clone_access
     validate_site_address "$project"
-    [[ "$port" =~ ^[0-9]+$ && "$port" -ge 1 && "$port" -le 65535 ]] || { print_error "Invalid application port"; return 1; }
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le 65535 ]] || { print_error "Invalid application port"; return 1; }
+    local used_ports
+    used_ports=$(list_used_ports)
+    if grep -qx "$port" <<< "$used_ports"; then
+        print_error "Port ${port} is already used or assigned to another project"
+        return 1
+    fi
     print_info "Project name: ${project}"
 
     # Check if project already exists
@@ -660,6 +816,7 @@ cmd_create_app() {
         print_error "Project '${project}' already exists (user exists)"
         exit 1
     fi
+    require_free_name "$project" app
 
     # Confirmation
     echo ""
@@ -683,7 +840,8 @@ cmd_create_app() {
 
     # Create system user
     print_info "Creating system user: ${project}"
-    run_cmd useradd -r -m -d "/home/${project}" -s /bin/bash "$project"
+    run_cmd useradd -r -m -d "${PROJECTS_DIR}/${project}" -s /bin/bash "$project"
+    register_project "$project" "$project.service"
 
     # Create directory structure
     create_directory_structure "$project"
@@ -693,7 +851,7 @@ cmd_create_app() {
 
     # Create .env file
     print_info "Creating .env file"
-    local env_file="/home/${project}/config/.env"
+    local env_file="${PROJECTS_DIR}/${project}/config/.env"
 
     if [[ "$DRY_RUN" == "true" ]]; then
         print_dry_run "Would write to ${env_file}:"
@@ -705,18 +863,16 @@ PORT=${port}
 EOF
         echo "---"
     else
-        cat > "$env_file" <<EOF
+        (umask 077; cat > "$env_file") <<EOF
 # Environment variables for ${project}
 # Add your configuration here
 PORT=${port}
 EOF
-        chown "${project}:${project}" "$env_file"
-        chmod 600 "$env_file"
     fi
 
     # Generate nginx configuration
     print_info "Generating nginx configuration"
-    local nginx_config="/home/${project}/config/nginx.conf"
+    local nginx_config="${PROJECTS_DIR}/${project}/config/nginx.conf"
 
     if [[ "$DRY_RUN" == "true" ]]; then
         print_dry_run "Would write to ${nginx_config}:"
@@ -725,8 +881,16 @@ EOF
         echo "---"
     else
         generate_app_nginx_config "$domain" "$project" "$port" > "$nginx_config"
-        chown "${project}:${project}" "$nginx_config"
     fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        print_dry_run "Write public project metadata (domain and port) for application hooks"
+    else
+        # Values are validated before use; metadata contains no credentials.
+        printf '{"project":"%s","domain":"%s","port":%s}\n' "$project" "$domain" "$port" > "$PROJECTS_DIR/$project/config/nginx-site.json"
+    fi
+
+    protect_project "$project"
 
     # Symlink nginx config
     print_info "Symlinking nginx configuration"
@@ -760,15 +924,6 @@ EOF
 
     # Display summary
     display_creation_summary "$project" "app" "$domain"
-
-    if [[ "$DRY_RUN" == true ]]; then
-        print_dry_run "Write public project metadata (domain and port) for application hooks"
-    else
-        # Values are validated before use; metadata contains no credentials.
-        printf '{"project":"%s","domain":"%s","port":%s}\n' "$project" "$domain" "$port" > "/home/$project/config/nginx-site.json"
-        chown "root:$project" "/home/$project/config/nginx-site.json"
-        chmod 640 "/home/$project/config/nginx-site.json"
-    fi
 }
 
 # ============================================================================
@@ -802,10 +957,7 @@ cmd_start() {
         exit 1
     fi
 
-    if ! project_exists "$project"; then
-        print_error "Project '${project}' does not exist"
-        exit 1
-    fi
+    require_managed_project "$project"
 
     local project_type
     project_type=$(get_project_type "$project")
@@ -858,10 +1010,7 @@ cmd_stop() {
         exit 1
     fi
 
-    if ! project_exists "$project"; then
-        print_error "Project '${project}' does not exist"
-        exit 1
-    fi
+    require_managed_project "$project"
 
     local project_type
     project_type=$(get_project_type "$project")
@@ -907,10 +1056,7 @@ cmd_restart() {
         exit 1
     fi
 
-    if ! project_exists "$project"; then
-        print_error "Project '${project}' does not exist"
-        exit 1
-    fi
+    require_managed_project "$project"
 
     local project_type
     project_type=$(get_project_type "$project")
@@ -930,17 +1076,14 @@ cmd_restart() {
 # ============================================================================
 
 cmd_status() {
-    local project="$1"
+    local project="${1:-}"
 
     if [[ -z "$project" ]]; then
         print_error "Usage: nginx-site status <project>"
         exit 1
     fi
 
-    if ! project_exists "$project"; then
-        print_error "Project '${project}' does not exist"
-        exit 1
-    fi
+    require_managed_project "$project"
 
     local project_type
     project_type=$(get_project_type "$project")
@@ -978,8 +1121,7 @@ cmd_list() {
                 local project
                 project=$(basename "$config")
 
-                # Verify project user exists
-                if project_exists "$project"; then
+                if is_managed_project "$project"; then
                     local project_type
                     project_type=$(get_project_type "$project")
 
@@ -1035,10 +1177,7 @@ cmd_remove() {
         exit 1
     fi
 
-    if ! project_exists "$project"; then
-        print_error "Project '${project}' does not exist"
-        exit 1
-    fi
+    require_managed_project "$project"
 
     local project_type
     project_type=$(get_project_type "$project")
@@ -1047,7 +1186,7 @@ cmd_remove() {
     echo ""
     print_warning "This will remove:"
     echo "  - System user: ${project}"
-    echo "  - Home directory: /home/${project}"
+    echo "  - Home directory: ${PROJECTS_DIR}/${project}"
     echo "  - Nginx configuration: ${SITES_ENABLED_DIR}/${project}"
 
     if [[ "$project_type" == "app" ]]; then
@@ -1094,11 +1233,12 @@ cmd_remove() {
 
     # Remove home directory
     print_info "Removing home directory"
-    run_cmd rm -rf "/home/${project}"
+    run_cmd rm -rf --one-file-system -- "${PROJECTS_DIR}/${project}"
 
     # Remove system user
     print_info "Removing system user"
     run_cmd userdel "$project"
+    run_cmd rm -f -- "$REGISTRY_DIR/$project"
 
     print_success "Project '${project}' removed successfully"
 }
@@ -1108,17 +1248,14 @@ cmd_remove() {
 # ============================================================================
 
 cmd_config() {
-    local project="$1"
+    local project="${1:-}"
 
     if [[ -z "$project" ]]; then
         print_error "Usage: nginx-site config <project>"
         exit 1
     fi
 
-    if ! project_exists "$project"; then
-        print_error "Project '${project}' does not exist"
-        exit 1
-    fi
+    require_managed_project "$project"
 
     local project_type
     project_type=$(get_project_type "$project")
@@ -1126,7 +1263,7 @@ cmd_config() {
     echo "Configuration files for project: ${project}"
     echo ""
     echo "Nginx configuration:"
-    echo "  /home/${project}/config/nginx.conf"
+    echo "  ${PROJECTS_DIR}/${project}/config/nginx.conf"
     echo "  ${SITES_ENABLED_DIR}/${project} (symlink)"
     echo ""
 
@@ -1135,16 +1272,75 @@ cmd_config() {
         echo "  ${SYSTEMD_DIR}/${project}.service"
         echo ""
         echo "Environment file:"
-        echo "  /home/${project}/config/.env"
+        echo "  ${PROJECTS_DIR}/${project}/config/.env"
         echo ""
     fi
 
     echo "Log files:"
-    echo "  /home/${project}/logs/access.log"
-    echo "  /home/${project}/logs/error.log"
+    echo "  ${PROJECTS_DIR}/${project}/logs/access.log"
+    echo "  ${PROJECTS_DIR}/${project}/logs/error.log"
     echo ""
     echo "Site directory:"
-    echo "  /home/${project}/site"
+    echo "  ${PROJECTS_DIR}/${project}/site"
+}
+
+# ============================================================================
+# Command: secure
+# ============================================================================
+
+# Apply the current ownership rules to a project created by an older version.
+# Safe to run again.
+cmd_secure() {
+    local project="" arg home conf backup foreign
+    for arg in "$@"; do
+        case "$arg" in
+            --dry-run) DRY_RUN=true ;;
+            -*) print_error "Unknown option: $arg"; return 1 ;;
+            *) [[ -z "$project" ]] || { print_error "Too many arguments"; return 1; }; project="$arg" ;;
+        esac
+    done
+    [[ -n "$project" ]] || { print_error "Usage: nginx-site secure <project> [--dry-run]"; return 1; }
+    require_managed_project "$project"
+    home="$PROJECTS_DIR/$project"
+    conf="$home/config/nginx.conf"
+
+    # Check everything that can be checked before the first change.
+    for arg in "$home" "$home/config" "$home/logs" "$home/site"; do
+        [[ -d "$arg" && ! -L "$arg" ]] || { print_error "Expected a real directory: $arg"; return 1; }
+    done
+    [[ -f "$conf" && ! -L "$conf" ]] || { print_error "Expected a regular file: $conf"; return 1; }
+    foreign=$(find "$home/logs" -mindepth 1 ! -name 'access.log*' ! -name 'error.log*' -print)
+    [[ -z "$foreign" ]] || {
+        print_error "logs/ becomes writable by nginx only; move these files and their writer first:"
+        echo "$foreign"
+        return 1
+    }
+    run_cmd nginx -t
+
+    if [[ "$DRY_RUN" != true ]]; then lock_project "$project"; fi
+    run_cmd mkdir -p "$home/config/nginx.d"
+    protect_project "$project"
+
+    if grep -Eq "^[[:space:]]*root $home/site;" "$conf" && ! grep -Fq 'well-known/) { return 404; }' "$conf"; then
+        if [[ "$DRY_RUN" == true ]]; then
+            print_dry_run "Block hidden files in $conf"
+        else
+            backup=$(mktemp)
+            cp -- "$conf" "$backup"
+            sed -i "s#^\\([[:space:]]*\\)root $home/site;#&\\n\\1location ~ /\\\\.(?!well-known/) { return 404; }#" "$conf"
+            if ! nginx -t; then
+                cat "$backup" > "$conf"
+                rm -f -- "$backup"
+                print_error "nginx rejected the new configuration; the previous one was restored"
+                return 1
+            fi
+            rm -f -- "$backup"
+        fi
+    fi
+    register_project "$project"
+    run_cmd systemctl reload nginx
+    print_success "Project '${project}' secured"
+    print_warning "The project could edit these files until now; review them: $conf, $home/config/nginx.d"
 }
 
 # ============================================================================
@@ -1271,6 +1467,7 @@ main() {
         echo "  nginx-site list"
         echo "  nginx-site remove <project> [--dry-run]"
         echo "  nginx-site config <project>"
+        echo "  nginx-site secure <project> [--dry-run]"
         echo ""
         echo "Options:"
         echo "  --dry-run    Show what would be done without executing"
@@ -1368,6 +1565,9 @@ main() {
             ;;
         config)
             cmd_config "$@"
+            ;;
+        secure)
+            cmd_secure "$@"
             ;;
         *)
             print_error "Unknown command: $command"
