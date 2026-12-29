@@ -6,7 +6,7 @@ import os
 import sys
 import time
 
-from . import deploy, engine, model, system
+from . import deploy, engine, model
 from .system import Error
 
 SETTINGS = ("repo", "branch", "domain", "port", "memory", "build_memory", "tls")
