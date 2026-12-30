@@ -18,7 +18,7 @@ from .system import Error
 
 TARGET = Path("/usr/local/bin/rak")
 KEPT_DIR = Path("/var/lib/rak/tool")
-RELEASES = "https://github.com/Rakjlou/nginx-site/releases"
+RELEASES = "https://github.com/Rakjlou/rak/releases"
 LARGEST = 10 << 20  # bytes
 
 
