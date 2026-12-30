@@ -6,7 +6,7 @@ import os
 import sys
 import time
 
-from . import deploy, engine, model, system
+from . import __version__, deploy, engine, model, system, upgrade
 from .resources import InterruptedRun, Units, update_problem
 from .system import Error, Temporary
 
@@ -292,6 +292,13 @@ def cmd_key(arguments):
     print(deploy.public_key(deployable(arguments.app)))
 
 
+def cmd_upgrade(arguments):
+    if arguments.back:
+        upgrade.back()
+    else:
+        upgrade.upgrade()
+
+
 def cmd_remove(arguments):
     config = model.load_config(arguments.app)
     if config is None:
@@ -309,6 +316,7 @@ def cmd_remove(arguments):
 
 def parser():
     root = argparse.ArgumentParser(prog="rak", description="Manage the services of this server.")
+    root.add_argument("--version", action="version", version=__version__)
     commands = root.add_subparsers(dest="command", required=True, metavar="command")
 
     def add(name, function, text, app="required"):
@@ -342,6 +350,8 @@ def parser():
     add("plan", cmd_plan, "Show what apply would change.", "optional")
     add("apply", cmd_apply, "Make the server match the desired state.", "optional")
     add("status", cmd_status, "Show the apps. Exits with 1 if one differs from its desired state.", "optional")
+    add("upgrade", cmd_upgrade, "Replace rak itself by its last published version.", "none").add_argument(
+        "--back", action="store_true", help="return to the version before")
     remove = add("remove", cmd_remove, "Remove an app and archive its data and secrets.")
     remove.add_argument("--purge", action="store_true", help="also delete the data and secrets")
     remove.add_argument("--yes", action="store_true", help="do not ask for confirmation")
@@ -358,7 +368,7 @@ def main(argv=None):
             if engine.busy():
                 print("another rak command is running: some differences may be temporary")
             return arguments.function(arguments) or 0
-        if arguments.command == "update":  # takes the lock only when there is something to deploy
+        if arguments.command in ("update", "upgrade"):  # they take the lock only when they change something
             return arguments.function(arguments)
         with engine.lock():
             return arguments.function(arguments) or 0
