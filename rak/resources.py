@@ -10,6 +10,7 @@ import os
 import pwd
 import re
 import stat
+import time
 from pathlib import Path
 
 from . import system
@@ -426,7 +427,12 @@ class Certificates:
     used and to leave the other certificates of the server alone.
     """
 
+    # Another attempt cannot help: a domain that does not lead here, or too many requests.
+    final = ("failed to authenticate", "challenges have failed", "ratelimited", "too many")
+    pause = 10  # seconds
+
     def __init__(self, config):
+        self.app = config.name
         self.wanted = [config.domain] if config.tls and config.state != "removed" else []
         self.record = STATE_DIR / config.name / "certificates"
 
@@ -459,10 +465,25 @@ class Certificates:
             if self.exists(domain):
                 system.run("certbot", "delete", "--non-interactive", "--cert-name", domain)
         for domain in self.missing():
-            system.run("certbot", "certonly", "--webroot", "-w", str(ACME_DIR), "--cert-name", domain, "-d", domain,
-                       "--non-interactive", "--agree-tos", "--register-unsafely-without-email",
-                       "--deploy-hook", "systemctl reload nginx")
+            try:
+                self.obtain(domain)
+            except Error as error:
+                raise Error(f"{error}\nThere is no certificate for {domain}. When the cause is fixed, run: "
+                            f"rak apply {self.app}\nLet's Encrypt refuses a domain after 5 failures in an hour.") from None
         self.save([domain for domain in self.recorded() if domain in self.wanted])
+
+    def obtain(self, domain):
+        """Try twice at most: Let's Encrypt allows 5 certificates a week for the same domain, even if they get lost."""
+        command = ("certbot", "certonly", "--webroot", "-w", str(ACME_DIR), "--cert-name", domain, "-d", domain,
+                   "--non-interactive", "--agree-tos", "--register-unsafely-without-email",
+                   "--deploy-hook", "systemctl reload nginx")
+        try:
+            system.run(*command)
+        except Error as error:
+            if any(reason in str(error).lower() for reason in self.final):
+                raise
+            time.sleep(self.pause)
+            system.run(*command)
 
 
 class RemovedFiles:
