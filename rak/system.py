@@ -63,7 +63,7 @@ def write(path, content, mode=0o644):
     checkpoint(f"write {path}")
     temporary.unlink(missing_ok=True)
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    with open(descriptor, "w") as file:
+    with open(descriptor, "wb" if isinstance(content, bytes) else "w") as file:
         os.fchmod(file.fileno(), mode)
         file.write(content)
         file.flush()

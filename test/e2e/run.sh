@@ -7,7 +7,7 @@ image=rak-e2e
 parallel=${PARALLEL:-$(($(nproc) * 2))}
 trap 'docker ps -aq --filter "name=^$image-$$-" | xargs -r docker rm -f >/dev/null' EXIT
 scenarios=("$@")
-[[ $# -gt 0 ]] || scenarios=(lifecycle refusals isolation deployment first_deployment_fails small_disk reboot versions auto_update first_tags update_timer refused_then_rollback existing_data uploads run_command
+[[ $# -gt 0 ]] || scenarios=(lifecycle refusals isolation deployment first_deployment_fails small_disk reboot versions auto_update first_tags update_timer refused_then_rollback existing_data uploads run_command upgrade
     interrupt_create interrupt_stop:{1,2}/2 interrupt_domain:{1,2}/2 interrupt_remove:{1,2,3}/3
     interrupt_archive:{1,2,3}/3 interrupt_first:{1,2,3}/3 interrupt_deploy:{1,2,3,4}/4 interrupt_refused:{1,2,3,4}/4
     interrupt_update:{1,2}/2 interrupt_auto_{on,off})
@@ -17,7 +17,9 @@ docker build -q -t "$image" test/e2e >/dev/null
 machine() {
     local name="$image-$$-$RANDOM$RANDOM" scenario="$1" code=0
     docker run -d --name "$name" --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp \
-        -v "$PWD/dist/rak:/usr/local/bin/rak:ro" -v "$PWD/test/e2e/suite.py:/suite.py:ro" "$image" >/dev/null
+        -v "$PWD/test/e2e/suite.py:/suite.py:ro" "$image" >/dev/null
+    # A copy, since "rak upgrade" replaces it.
+    docker cp -q dist/rak "$name:/usr/local/bin/rak"
     ready "$name"
     if [[ "$scenario" == reboot ]]; then
         docker exec "$name" python3 /suite.py before_reboot && docker restart -t 20 "$name" >/dev/null \

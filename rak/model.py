@@ -130,6 +130,12 @@ class Manifest:
     timeout: int = 30
 
 
+def from_json(cls, text):
+    """Ignore unknown fields: they come from a later version of rak, before "rak upgrade --back"."""
+    known = {item.name for item in dataclasses.fields(cls)}
+    return cls(**{key: value for key, value in json.loads(text).items() if key in known})
+
+
 @dataclass
 class Release:
     """Which release the app must run. Written in one step, so a switch is never half done."""
@@ -157,7 +163,7 @@ class Release:
     @classmethod
     def load(cls, config):
         text = system.read(cls.path(config))
-        return cls() if text is None else cls(**json.loads(text))
+        return cls() if text is None else from_json(cls, text)
 
     def save(self, config):
         self.versions = {name: version for name, version in self.versions.items() if name in self.kept}

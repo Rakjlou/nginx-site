@@ -17,11 +17,31 @@ Each app has a desired state. Every command records what you want, then applies 
 `rak` is one file. It needs Python 3.11 and systemd 252 or later (Debian 12), nginx, certbot, git and dbus (installed by default on most Debian servers).
 
 ```bash
-./build.sh
-sudo install -m 755 dist/rak /usr/local/bin/rak
+curl -fLO https://github.com/Rakjlou/nginx-site/releases/latest/download/rak
+sudo install -m 755 rak /usr/local/bin/rak
 ```
 
-Keep this path: the automatic updates use it. Install the new file over the old one to upgrade. To uninstall, remove the apps, then `/usr/local/bin/rak`, `/etc/rak`, `/var/lib/rak`, `/srv/apps` and `/etc/nginx/conf.d/rak.conf`, and reload nginx. `/srv/removed` holds the archives: look at it before deleting it.
+Keep this path: the automatic updates of the apps and `rak upgrade` use it. `./build.sh` makes the same file from the sources, as `dist/rak`.
+
+To uninstall, remove the apps, then `/usr/local/bin/rak`, `/etc/rak`, `/var/lib/rak`, `/srv/apps` and `/etc/nginx/conf.d/rak.conf`, and reload nginx. `/srv/removed` holds the archives: look at it before deleting it.
+
+## Upgrade
+
+```bash
+sudo rak upgrade          # install the last published version of rak
+sudo rak upgrade --back   # return to the version before
+rak --version
+```
+
+This is never automatic, because `rak` runs as root and manages all the apps. Before replacing anything, `rak upgrade` checks the digest of the file, starts it, and makes it read the apps of the server. The apps are not touched: the command shows what `rak apply` would now change, if anything. The replaced versions stay in `/var/lib/rak/tool`.
+
+The digest detects a damaged file. It does not protect from someone who controls the GitHub repository: they could publish both files.
+
+To publish a version, push its tag. GitHub runs all the tests on it, and publishes it only if they pass:
+
+```bash
+git tag v1.2.3 && git push origin v1.2.3
+```
 
 ## Commands
 

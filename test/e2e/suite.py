@@ -1,12 +1,15 @@
 """End-to-end scenarios. Runs as root inside the disposable machine only."""
 
+import hashlib
 import itertools
+import json
 import os
 import signal
 import subprocess
 import sys
 import time
 import traceback
+import zipfile
 from pathlib import Path
 
 TOOL = "/usr/local/bin/rak"
@@ -14,7 +17,8 @@ TOOL = "/usr/local/bin/rak"
 KILLER = f"""
 import os, signal, sys
 sys.path.insert(0, {TOOL!r})
-from rak import cli, system
+from rak import cli, system, upgrade
+upgrade.RELEASES = "file:///root/releases"
 left = int(sys.argv.pop(1))
 def checkpoint(label):
     global left
@@ -145,7 +149,7 @@ def machine(times=False):
     lines = []
     for root in ("/etc/rak", "/etc/systemd/system", "/etc/nginx", "/var/lib/rak", "/srv", "/etc/letsencrypt"):
         for path in sorted(Path(root).rglob("*")):
-            if path.name in ("worker", "cleaned") or "repo.git" in path.parts:
+            if path.name in ("worker", "cleaned") or {"repo.git", "tool"} & set(path.parts):
                 continue
             info = path.lstat()
             line = f"{path} {info.st_uid} {info.st_mode:o}"
@@ -826,6 +830,101 @@ def run_command():
     tool("stop", "blog")
     assert tool("run", "blog", "--", "echo", "still works") == "still works\n"
     settled("apply")
+
+
+def publish(name, change=lambda text: text, announced=None):
+    """What the release workflow does, from the tool under test."""
+    release = Path(f"/root/releases/download/{name}")
+    release.mkdir(parents=True, exist_ok=True)
+    (release / "rak").write_bytes(b"#!/usr/bin/python3 -I\n")
+    with zipfile.ZipFile("/root/original") as source, zipfile.ZipFile(release / "rak", "a") as target:
+        for item in source.namelist():
+            text = source.read(item).decode()
+            if item == "rak/__init__.py":
+                text = text.replace('"dev"', f'"{announced or name}"')
+            target.writestr(item, change(text))
+    latest = Path("/root/releases/latest/download")
+    latest.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256((release / "rak").read_bytes()).hexdigest()
+    (latest / "rak.json").write_text(json.dumps({"version": name, "sha256": digest}))
+
+
+def upgrade():
+    """Replace the tool, refuse a bad file, go back, be interrupted."""
+    def run(*arguments, code=0, kill=0):
+        result = subprocess.run([sys.executable, "-c", KILLER, str(kill), "upgrade", *arguments],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert result.returncode == code, f"{arguments}: exit {result.returncode}\n{result.stdout}"
+        return result.stdout
+
+    def current():
+        return shell(f"{TOOL} --version")
+    shell(f"cp {TOOL} /root/original; chmod 755 {TOOL}")
+    assert "cannot download" in run(code=1)
+    assert "no earlier version" in run("--back", code=1)
+    deployed()
+    before = machine(times=True)
+    publish("v1.0.0")
+    assert "dev replaced by v1.0.0" in run() and current() == "v1.0.0"
+    assert "last version" in run()
+    assert shell(f"stat -c '%U %a' {TOOL}") == "root 755"
+    settled("apply")
+
+    # Nothing is replaced by a damaged file, one that does not start, lies, or does not know the apps.
+    publish("v1.1.0")
+    with open("/root/releases/download/v1.1.0/rak", "ab") as file:
+        file.write(b"x")
+    assert "damaged" in run(code=1)
+    publish("v1.1.0", lambda text: "import nothing")
+    assert "does not work" in run(code=1)
+    publish("v1.1.0")
+    broken = Path("/root/releases/download/v1.1.0/rak").read_bytes().partition(b"\n")[2]
+    Path("/root/releases/download/v1.1.0/rak").write_bytes(broken)
+    Path("/root/releases/latest/download/rak.json").write_text(
+        json.dumps({"version": "v1.1.0", "sha256": hashlib.sha256(broken).hexdigest()}))
+    assert "does not work" in run(code=1)
+    publish("v1.1.0", announced="v9.0.0")
+    assert "does not work" in run(code=1)
+    publish("v1.1.0", lambda text: text.replace('    memory: str = "512M"\n', ""))
+    assert "does not understand" in run(code=1)
+    Path("/root/releases/latest/download/rak.json").write_text('{"version": "../x", "sha256": ""}')
+    assert "not valid" in run(code=1)
+    assert current() == "v1.0.0" and shell("ls /var/lib/rak/tool") == "rak-dev\nrak-v1.0.0"
+    tool("apply")
+
+    # The difference made by a new version is shown, not applied.
+    publish("v1.10.0", lambda text: text.replace("{config.max_upload}", "99M"))
+    output = run()
+    assert "write /etc/nginx/sites-enabled/rak-blog.conf" in output and current() == "v1.10.0", (current(), output)
+    assert "replaced by v1.0.0" in run("--back") and current() == "v1.0.0"
+    settled("apply")
+    assert "replaced by dev" in run("--back") and current() == "dev"
+    publish("v1.0.0")
+    run()
+    publish("v0.9.0")
+    assert "last version" in run() and current() == "v1.0.0"
+
+    # At any moment, the tool in place works, and repeating the command completes it.
+    publish("v2.0.0")
+    for arguments, end in ((), "v2.0.0"), (("--back",), "v1.10.0"):
+        saved = shell(f"{TOOL} --version")
+        copy = Path(TOOL).read_bytes()
+        for point in itertools.count(1):
+            result = subprocess.run([sys.executable, "-c", KILLER, str(point), "upgrade", *arguments],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if result.returncode != -signal.SIGKILL:
+                break
+            assert current() == saved, result.stdout
+        assert point > 2 and current() == end, (point, result.stdout)
+        assert copy == Path(f"/var/lib/rak/tool/rak-{saved}").read_bytes()
+    # Records written by a later version are still understood.
+    state = Path("/var/lib/rak/apps/blog/release.json")
+    state.write_text(json.dumps(json.loads(state.read_text()) | {"future": 1}))
+    tool("apply")
+    assert '"future"' in state.read_text()
+    tool("status")
+    tool("rollback", "blog", code=1)
+    assert before.count("app-blog-web") == machine(times=True).count("app-blog-web")
 
 
 def small_disk():

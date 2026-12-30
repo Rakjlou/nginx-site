@@ -14,7 +14,7 @@ import stat
 from pathlib import Path
 
 from . import system
-from .model import Release, parse_manifest, tomllib
+from .model import Release, from_json, parse_manifest, tomllib
 from .resources import APPS_DIR, HARDENING, HEADER, RUNTIME_UNITS, InterruptedBuild, digest
 from .system import Error, Temporary
 
@@ -159,7 +159,7 @@ class Followed:
     @classmethod
     def load(cls, config):
         text = system.read(cls.path(config))
-        found = cls() if text is None else cls(**json.loads(text))
+        found = cls() if text is None else from_json(cls, text)
         if not found.mark:
             # Nothing deployed from a tag yet: start above the versions that the current release contains.
             current = Release.load(config).current

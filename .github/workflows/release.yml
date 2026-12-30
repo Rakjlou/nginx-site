@@ -1,0 +1,35 @@
+# Publish the version of a tag of main, once all the tests pass on it.
+name: release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: read
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The tag must be on main
+        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Build
+        run: |
+          sh build.sh "$TAG"
+          test "$(python3 -I dist/rak --version)" = "$TAG"
+          printf '{"version": "%s", "sha256": "%s"}\n' "$TAG" "$(sha256sum dist/rak | cut -d' ' -f1)" > dist/rak.json
+      # A tag below the last version is published, without becoming the one that "rak upgrade" installs.
+      - name: Publish
+        run: |
+          highest=$(git tag --list 'v*' | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -1)
+          latest=$([ "$highest" = "$TAG" ] && echo true || echo false)
+          gh release create "$TAG" dist/rak dist/rak.json --verify-tag --generate-notes --title "rak $TAG" --latest="$latest"
