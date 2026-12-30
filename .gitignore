@@ -13,10 +13,6 @@ Thumbs.db
 *.bak
 *.backup
 
-# Local config (for development/testing)
-.nginx-site.conf
-nginx-site.conf
-
 # Build output
 dist/
 __pycache__/
