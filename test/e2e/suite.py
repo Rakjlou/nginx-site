@@ -83,7 +83,9 @@ def settled(*arguments):
     before = machine(times=True)
     output = tool(*arguments)
     assert "nothing" in output and "done" not in output, f"{arguments} changed something again:\n{output}"
-    assert machine(times=True) == before, f"{arguments} touched the machine again"
+    after = machine(times=True)
+    different = "\n".join(sorted(set(before.splitlines()) ^ set(after.splitlines())))
+    assert after == before, f"{arguments} touched the machine again:\n{different}"
 
 
 def commit(app="blog", manifest=MANIFEST, **files):
@@ -107,8 +109,14 @@ def commit(app="blog", manifest=MANIFEST, **files):
 
 def release(app="blog", manifest=MANIFEST, **files):
     name = commit(app, manifest, **files)
-    tool("deploy", app)
+    tool("deploy", app, "--ref", "main")
     return name
+
+
+def tag(name, app="blog", **files):
+    """Publish a new version with its tag."""
+    commit(app, **files)
+    return shell(f"git -C /root/git/{app} tag {name}; git -C /root/git/{app} rev-parse {name}^{{commit}}")[:12]
 
 
 def get(path="/", app="blog", scheme="https", tries=30):
@@ -171,7 +179,7 @@ def reset():
 def deployed():
     commit()
     tool(*CREATE)
-    tool("deploy", "blog")
+    tool("deploy", "blog", "--ref", "main")
 
 
 # Scenarios ---------------------------------------------------------------------
@@ -294,7 +302,7 @@ def refusals():
                 *(f'version = 1\npersist = {paths}\n[process.a]\nrun = "x"' for paths in (
                     '["../x"]', '["/etc"]', '["a", "a/b"]', '["a", "a"]', '[".git"]', '"a"', '["a//b"]'))):
         commit(manifest=bad)
-        tool("deploy", "blog", code=1)
+        tool("deploy", "blog", "--ref", "main", code=1)
     assert machine(times=True) == good
     commit()
 
@@ -302,12 +310,12 @@ def refusals():
     foreign = Path("/etc/systemd/system/app-blog-extra.service")
     foreign.write_text("[Service]\nExecStart=/bin/true\n")
     commit(manifest=MANIFEST + '[process.extra]\nrun = "sleep infinity"\n')
-    tool("deploy", "blog", code=1)
+    tool("deploy", "blog", "--ref", "main", code=1)
     assert foreign.read_text().startswith("[Service]")
     assert serves("hello|200")
     tool("status")
     foreign.unlink()
-    tool("deploy", "blog")
+    tool("deploy", "blog", "--ref", "main")
 
     # An nginx failure restores the previous file, and the other app keeps working.
     broken = Path("/etc/nginx/sites-enabled/broken")
@@ -370,7 +378,7 @@ def isolation():
     assert "|404" in get("/.hidden", app="my")
     os.symlink("/etc/passwd", "/root/git/my/leak")
     commit("my", 'version = 1\n[static]\nroot = "."\n')
-    assert "links outside" in tool("deploy", "my", code=1)
+    assert "links outside" in tool("deploy", "my", "--ref", "main", code=1)
     tool("status")
     # "remove my" leaves "my-app" alone.
     tool("remove", "my", "--purge", "--yes")
@@ -410,9 +418,9 @@ def deployment():
     tool(*CREATE)
     Path("/etc/rak/apps/blog.env").write_text("SECRET_KEY=hunter2\n")
     tool("apply")
-    first = tool("deploy", "blog").split()[-2]
+    first = tool("deploy", "blog", "--ref", "main").split()[-2]
     again = machine(times=True)
-    assert "already deployed" in tool("deploy", "blog")
+    assert "already deployed" in tool("deploy", "blog", "--ref", "main")
     assert machine(times=True) == again
     settled("apply")
     log = Path("/var/lib/rak/apps/blog/build.log").read_text()
@@ -440,18 +448,18 @@ def deployment():
     process = shell("systemctl show -P MainPID app-blog-web")
     commit(version="3", **{"build.sh": "echo something went wrong; exit 3"})
     commit(manifest=BUILD, version="3", **{"build.sh": "echo something went wrong; exit 3"})
-    assert "something went wrong" in tool("deploy", "blog", code=1)
+    assert "something went wrong" in tool("deploy", "blog", "--ref", "main", code=1)
     commit(manifest=BUILD, **{"build.sh": "python3 -c 'x = bytearray(400 << 20)'"})
     tool("set", "blog", "build_memory=64M")
-    assert "build_memory" in tool("deploy", "blog", code=1)
+    assert "build_memory" in tool("deploy", "blog", "--ref", "main", code=1)
     commit(manifest='persist = ["data"]\n' + MANIFEST, **{"data/seed": "x"})
-    assert "must not contain" in tool("deploy", "blog", code=1)
+    assert "must not contain" in tool("deploy", "blog", "--ref", "main", code=1)
     shell("rm /root/git/blog/data/seed")
     assert process == shell("systemctl show -P MainPID app-blog-web"), "a failed build restarted the app"
     for broken in (dict(broken="yes"), dict(broken=None, **{"server.py": "import nothing"}),
                    dict(manifest=MANIFEST.replace("exec sleep infinity", "sleep 1; exit 1"))):
         commit(**broken)
-        output = tool("deploy", "blog", code=1)
+        output = tool("deploy", "blog", "--ref", "main", code=1)
         assert "refused" in output, output
         assert "import nothing" not in broken.get("server.py", "") or "No module named 'nothing'" in output, output
         assert serves("2|200", path="/version")
@@ -463,7 +471,7 @@ def deployment():
     shell("rm -f /root/git/blog/broken")
     commit(manifest=BUILD, version="3", **{"build.sh": "sleep 60", "server.py": SERVER})
     for interruption in (signal.SIGINT, signal.SIGKILL):
-        command = subprocess.Popen([TOOL, "deploy", "blog"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        command = subprocess.Popen([TOOL, "deploy", "blog", "--ref", "main"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
             time.sleep(0.1)
             if shell("systemctl is-active rak-build-blog") == "activating":
@@ -517,14 +525,45 @@ def update(code=0):
     return tool("update", code=code)
 
 
+def versions():
+    """Deploy the highest version of the branch, whatever the order of the tags."""
+    commit(version="0")
+    tool(*CREATE)
+    assert "--ref main" in tool("deploy", "blog", code=1), "without a tag, the way out must be given"
+    tag("v1.9.0", version="1.9")
+    ten = tag("1.10.0", version="1.10")
+    tag("v1.2.0", version="1.2")
+    for other in ("v2.0.0-rc.1", "v2", "v01.20.0", "release-3.0.0", "v3.0.0.0"):
+        tag(other, version=other)
+    assert "nothing" in tool("plan")
+    assert f"1.10.0 ({ten}) deployed" in tool("deploy", "blog")
+    assert serves("1.10|200", path="/version")
+    assert f"release 1.10.0 ({ten})" in tool("status")
+    assert "already deployed" in tool("deploy", "blog")
+    # A pre-release or a branch is deployed only when named.
+    assert "v2.0.0-rc.1 (" in tool("deploy", "blog", "--ref", "v2.0.0-rc.1")
+    tool("deploy", "blog")
+    main = tool("deploy", "blog", "--ref", "main").split()[-2]
+    assert "more recent than 1.10.0" in tool("deploy", "blog", code=1), "going back must be explicit"
+    assert "back to 1.10.0" in tool("rollback", "blog")
+    tool("deploy", "blog", "--ref", "main")
+    # An annotated tag on the commit in service gives it a name, without a restart.
+    process = shell("systemctl show -P MainPID app-blog-web")
+    shell("cd /root/git/blog && git -c user.name=t -c user.email=t@t tag -a v2.0.0 -m two main")
+    assert f"v2.0.0 ({main}) is already deployed" in tool("deploy", "blog")
+    assert f"v2.0.0 ({main})" in tool("status")
+    assert process == shell("systemctl show -P MainPID app-blog-web")
+    settled("apply")
+
+
 def auto_update():
-    """New commits are deployed. A refused commit or a rollback waits for the next one."""
+    """New versions are deployed. After a refusal or a rollback, only a higher one is."""
     without_timer()
     deployed()
     tool("create", "two", "--repo", "/root/git/two", "--domain", "two.test", "--auto-update")
-    commit("two")
+    tag("v1.0.0", app="two")
     assert "nothing" in update(), "the first deployment must be manual"
-    commit(version="0")
+    tag("v1.0.0", version="1")
     assert "nothing" in update(), "an app that did not ask for updates was updated"
     assert shell("systemctl is-enabled rak-update.timer; systemctl is-active rak-update.timer") == "enabled\nactive"
     tool("remove", "two", "--purge", "--yes")
@@ -532,36 +571,63 @@ def auto_update():
     tool("set", "blog", "auto_update=true")
     settled("apply")
     update()
-    assert serves("0|200", path="/version")
+    assert serves("1|200", path="/version")
 
-    second = commit(version="2")
-    assert second in update()
-    assert serves("2|200", path="/version")
+    commit(version="untagged")
+    settled("update")
+    tag("v1.2.0", version="1.2")
+    assert "v1.2.0" in update()
+    assert serves("1.2|200", path="/version")
     settled("update")
     settled("apply")
-
-    commit(version="3", broken="yes")
-    assert "refused" in update(code=1)
-    assert serves("2|200", path="/version")
+    # Lower versions, pre-releases and moved tags change nothing.
+    tag("v1.1.9", version="1.1.9")
+    tag("v2.0.0-rc.1", version="rc")
+    shell("git -C /root/git/blog tag -f v1.2.0 main")
     settled("update")
-    assert "waiting for another commit" in tool("status")
-    commit(manifest="nonsense", broken=None)
+    assert "release v1.2.0 (" in tool("status") and "above v1.2.0" in tool("status")
+
+    # A tag outside the branch waits until it is merged.
+    shell("git -C /root/git/blog checkout -q -b feature")
+    tag("v1.3.0", version="1.3")
+    shell("git -C /root/git/blog checkout -q main")
+    update()
+    settled("update")
+    assert serves("1.2|200", path="/version")
+    assert "v1.3.0 is ignored: it is not on main" in tool("status")
+    shell("git -C /root/git/blog merge -q --ff-only feature")
+    update()
+    assert serves("1.3|200", path="/version")
+    assert "ignored" not in tool("status")
+
+    tag("v1.4.0", version="1.4", broken="yes")
+    assert "refused" in update(code=1)
+    assert serves("1.3|200", path="/version")
+    settled("update")
+    assert "last deployment failed: v1.4.0" in tool("status") and "release v1.3.0" in tool("status")
+    tag("v1.4.1", manifest="nonsense", broken=None)
     update(code=1)
     settled("update")
-    commit(version="4")
-    update()
-    assert serves("4|200", path="/version")
-    assert "waiting" not in tool("status")
+    # Several versions at once: only the highest is deployed.
+    tag("v1.5.0", version="1.5")
+    tag("v1.6.0", version="1.6")
+    assert "v1.5.0" not in update()
+    assert serves("1.6|200", path="/version")
+    assert "failed" not in tool("status")
 
-    tool("rollback", "blog")
+    assert "back to v1.3.0" in tool("rollback", "blog")
     settled("update")
-    assert serves("2|200", path="/version")
-    commit(version="5")
+    assert serves("1.3|200", path="/version")
+    assert "above v1.6.0" in tool("status")
+    tag("v1.5.9", version="1.5.9")
+    settled("update")
+    # A higher version may be an older commit: the tag decides.
+    shell("git -C /root/git/blog tag v1.7.0 v1.5.0")
     update()
-    assert serves("5|200", path="/version")
-    tool("deploy", "blog", "--ref", second)
+    assert serves("1.5|200", path="/version")
+    tool("deploy", "blog", "--ref", "v1.3.0")
     settled("update")
-    assert serves("2|200", path="/version")
+    assert serves("1.3|200", path="/version")
 
     # An unreachable repository is reported, then forgotten.
     shell("mv /root/git/blog /root/git/away")
@@ -572,7 +638,7 @@ def auto_update():
     assert "failed" not in tool("status")
 
     tool("stop", "blog")
-    commit(version="6")
+    tag("v1.8.0", version="1.8")
     assert "nothing" in update()
     holder = subprocess.Popen(["flock", "/run/rak/engine.lock", "sleep", "2"])
     time.sleep(0.5)
@@ -581,14 +647,41 @@ def auto_update():
     holder.wait()
     tool("start", "blog")
     update()
-    assert serves("6|200", path="/version")
+    assert serves("1.8|200", path="/version")
+
+
+def first_tags():
+    """Automatic updates start from what is deployed, not from the tags that it already contains."""
+    without_timer()
+    tag("v0.9.0", version="0.9")
+    tool(*CREATE, "--auto-update")
+    current = release(version="now")
+    # State written by the version of rak that followed every commit.
+    state = Path("/var/lib/rak/apps/blog")
+    (state / "release.json").write_text(f'{{"current": "{current}", "previous": "", "trial": false, "older": ""}}\n')
+    (state / "attempt.json").write_text('{"commit": "abc", "error": ""}\n')
+    (state / "followed.json").unlink(missing_ok=True)
+    shell(f"git --git-dir {state}/repo.git tag -d v0.9.0")
+    settled("apply")
+    update()
+    assert serves("now|200", path="/version"), "an older version replaced the current release"
+    process = shell("systemctl show -P MainPID app-blog-web")
+    shell("git -C /root/git/blog tag v1.0.0 main")
+    update()
+    assert f"release v1.0.0 ({current})" in tool("status")
+    assert process == shell("systemctl show -P MainPID app-blog-web")
+    settled("update")
+    tag("v1.0.1", version="next")
+    update()
+    assert serves("next|200", path="/version")
+    settled("update")
 
 
 def update_timer():
     """The real timer, without help."""
     deployed()
     tool("set", "blog", "auto_update=true")
-    commit(version="7")
+    tag("v7.0.0", version="7")
     for _ in range(200):
         if get("/version") == "7|200":
             break
@@ -598,7 +691,7 @@ def update_timer():
     shell("while systemctl is-active rak-update | grep -q activating; do sleep 0.2; done")
     settled("apply")
     # Stopping the updates also stops the build in progress, and it is tried again later.
-    commit(manifest=BUILD, version="8", **{"build.sh": "sleep 60"})
+    tag("v8.0.0", manifest=BUILD, version="8", **{"build.sh": "sleep 60"})
     shell("systemctl start --no-block rak-update")
     for _ in range(50):
         time.sleep(0.1)
@@ -618,10 +711,10 @@ def refused_then_rollback():
     """A refused release takes nothing away: the two releases before it stay."""
     commit(version="1")
     tool(*CREATE)
-    first = tool("deploy", "blog").split()[-2]
+    first = tool("deploy", "blog", "--ref", "main").split()[-2]
     second = release(version="2")
     commit(version="3", broken="yes")
-    output = tool("deploy", "blog", code=1)
+    output = tool("deploy", "blog", "--ref", "main", code=1)
     assert "refused" in output and f"delete the release {first}" not in output, output
     assert sorted(os.listdir("/srv/apps/blog/releases")) == sorted([first, second])
     settled("apply")
@@ -640,7 +733,7 @@ def refused_then_rollback():
 
     # Nothing stays after a failed build and a removal, not even rotated logs.
     commit(manifest=BUILD, **{"build.sh": "exit 1"})
-    tool("deploy", "blog", code=1)
+    tool("deploy", "blog", "--ref", "main", code=1)
     assert "rak-build" not in shell("systemctl list-units --all --failed")
     get()
     shell("cp /var/log/nginx/blog.access.log /var/log/nginx/blog.access.log.1; touch /var/log/nginx/blogger.access.log")
@@ -658,7 +751,7 @@ def existing_data():
     assert shell("stat -c '%U %a' /srv/apps/blog/data; ls -A /srv/apps/blog/data") == "app-blog 700"
     shell("cp -R /old/data/. /srv/apps/blog/data/; chown -R app-blog:app-blog /srv/apps/blog/data")
     settled("apply")
-    name = tool("deploy", "blog").split()[-2]
+    name = tool("deploy", "blog", "--ref", "main").split()[-2]
     data, code = "/srv/apps/blog/data", f"/srv/apps/blog/releases/{name}"
     assert get(f"/read{data}/base") == "base\n|200" and get(f"/read{data}/base-wal") == "wal\n|200"
     assert get(f"/read{code}/var/files/one") == "one\n|200"
@@ -732,17 +825,17 @@ def small_disk():
     shell("mkdir -p /srv; mount -t tmpfs -o size=800M tmpfs /srv")
     commit()
     tool(*CREATE)
-    assert "not enough disk space" in tool("deploy", "blog", code=1)
+    assert "not enough disk space" in tool("deploy", "blog", "--ref", "main", code=1)
     tool("status")
     shell("mount -o remount,size=1200M /srv")
-    tool("deploy", "blog")
+    tool("deploy", "blog", "--ref", "main")
     assert serves("hello|200")
 
 
 def first_deployment_fails():
     commit(broken="yes")
     tool(*CREATE)
-    tool("deploy", "blog", code=1)
+    tool("deploy", "blog", "--ref", "main", code=1)
     assert serves("|503")
     tool("status")
     release(broken=None)
@@ -791,13 +884,13 @@ def interrupt_first():
     def prepare():
         commit(manifest='persist = ["files"]\n' + BUILD, **{"build.sh": "echo built > built"})
         tool(*CREATE)
-    interrupt("first deployment", prepare, ("deploy", "blog"), lambda: get())
+    interrupt("first deployment", prepare, ("deploy", "blog", "--ref", "main"), lambda: get())
 
 
 def prepare_deploy():
     commit(manifest='persist = ["files"]\n' + BUILD, version="1", **{"build.sh": "echo built > built"})
     tool(*CREATE)
-    tool("deploy", "blog")
+    tool("deploy", "blog", "--ref", "main")
     Path("/srv/apps/blog/data/files/base").write_text("precious")
     commit(manifest='persist = ["files"]\n' + BUILD.replace("process.worker", "process.other"), version="2")
 
@@ -806,17 +899,17 @@ def interrupt_deploy():
     def finish():
         assert serves("2|200", path="/version")
         assert Path("/srv/apps/blog/data/files/base").read_text() == "precious"
-    interrupt("deploy", prepare_deploy, ("deploy", "blog"), finish)
+    interrupt("deploy", prepare_deploy, ("deploy", "blog", "--ref", "main"), finish)
 
 
 def interrupt_update():
     without_timer()
 
     def prepare():
-        commit(version="1")
+        tag("v1.0.0", version="1")
         tool(*CREATE, "--auto-update")
         tool("deploy", "blog")
-        commit(version="2")
+        tag("v2.0.0", version="2")
     interrupt("update", prepare, ("update",), lambda: get())
 
 
@@ -840,11 +933,11 @@ def interrupt_refused():
     for point in itertools.count(first, step):
         reset()
         prepare_deploy()
-        tool("deploy", "blog")
+        tool("deploy", "blog", "--ref", "main")
         kept = os.listdir("/srv/apps/blog/releases")
         assert len(kept) == 2
         commit(manifest=BUILD.replace("process.worker", "process.other"), version="3", broken="yes")
-        result = subprocess.run([sys.executable, "-c", KILLER, str(point), "deploy", "blog"],
+        result = subprocess.run([sys.executable, "-c", KILLER, str(point), "deploy", "blog", "--ref", "main"],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if result.returncode != -signal.SIGKILL:
             assert result.returncode == 1, result.stdout

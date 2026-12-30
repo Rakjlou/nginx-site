@@ -139,14 +139,14 @@ def apply(config, report=print):
 def roll_back(config, failed, error, report):
     """Put the previous release back, and always end with an error."""
     if failed.previous:
-        report(f"the release {failed.current} does not work, back to {failed.previous}")
+        report(f"the release {failed.label(failed.current)} does not work, back to {failed.label(failed.previous)}")
     else:
         report(f"the release {failed.current} does not work and there is no previous one")
     logs = health.logs(config, failed)
     # Nothing to fall back on if this one fails too, so it is not on trial.
-    release = Release(current=failed.previous, previous=failed.older)
+    release = Release(current=failed.previous, previous=failed.older, versions=failed.versions)
     release.save(config)
-    message = f"the release {failed.current} was refused: {error}{logs}"
+    message = f"the release {failed.label(failed.current)} was refused: {error}{logs}"
     try:
         converge(config, release, report)
         if release.current:
@@ -156,12 +156,13 @@ def roll_back(config, failed, error, report):
     raise Error(message)
 
 
-def switch(config, name, report=print):
+def switch(config, name, report=print, version=""):
     """Run another complete release, on trial until it has proved that it works."""
     release = Release.load(config)
     if name != release.current:
         # A release that never proved itself is no fallback: keep the ones before it.
         proved = [other for other in release.kept if other != name and not (release.trial and other == release.current)]
         previous, older = (*proved, "", "")[:2]
-        Release(current=name, previous=previous, trial=True, older=older).save(config)
+        Release(current=name, previous=previous, trial=True, older=older,
+                versions=release.versions | ({name: version} if version else {})).save(config)
     return apply(config, report)

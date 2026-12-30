@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import system
 from .model import Release, parse_manifest, tomllib
-from .resources import APPS_DIR, HARDENING, HEADER, RUNTIME_UNITS, InterruptedBuild
+from .resources import APPS_DIR, HARDENING, HEADER, RUNTIME_UNITS, InterruptedBuild, digest
 from .system import Error, Temporary
 
 MANIFEST = "rak.toml"
@@ -55,7 +55,8 @@ class Repository:
                         "--git-dir", str(self.path))
         self.env = git_environment(config)
 
-    def fetch(self):
+    def fetch(self, report):
+        report(f"fetch {self.config.repo}")
         if not (self.path / "HEAD").exists():
             system.run("git", "init", "-q", "--bare", str(self.path), env=self.env)
         try:
@@ -64,17 +65,38 @@ class Repository:
         except Error as error:
             raise Temporary(str(error)) from None
 
-    def remote_tip(self):
-        """Last commit of the followed branch, asked to the remote repository without fetching anything."""
-        reference = f"refs/heads/{self.config.branch}"
-        code, output = system.query("timeout", "60", *self.command, "ls-remote", "--", self.config.repo, reference,
-                                    env=self.env)
+    def candidates(self, mark):
+        """Digest of what could lead to an update, asked to the remote repository without fetching anything.
+
+        Covers the versions above "mark" and the branch, since a tag may be merged into it later.
+        Empty when there is no such version.
+        """
+        branch = f"refs/heads/{self.config.branch}"
+        code, output = system.query("timeout", "60", *self.command, "ls-remote", "--", self.config.repo, branch,
+                                    "refs/tags/*", env=self.env)
         if code:
             raise Temporary(f"cannot read {self.config.repo}: {output or 'no answer'}")
-        found = re.search(rf"^([0-9a-f]{{40,64}})\t{re.escape(reference)}$", output, re.MULTILINE)
-        if not found:
+        found = {name: commit for commit, name in re.findall(r"^([0-9a-f]{40,64})\t(\S+)$", output, re.MULTILINE)}
+        if branch not in found:
             raise Temporary(f"the branch {self.config.branch} does not exist in {self.config.repo}")
-        return found[1]
+        # An annotated tag has a second line, with ^{}. The first one is enough to notice a change.
+        tags = [f"{name} {commit}" for name, commit in sorted(found.items())
+                if name.startswith("refs/tags/") and newer(name.removeprefix("refs/tags/"), mark)]
+        return digest(found[branch], *tags) if tags else ""
+
+    def highest(self, reference=None):
+        """The highest version among the fetched tags, or among those that a commit contains."""
+        merged = [f"--merged={reference}"] if reference else []
+        code, output = self.query("for-each-ref", *merged, "--format=%(refname:strip=2)", "refs/tags")
+        return "" if code else max((tag for tag in output.split() if version(tag)), key=lambda tag: (version(tag), tag),
+                                   default="")
+
+    def followed(self):
+        """The highest version on the branch of the app."""
+        return self.highest(f"refs/heads/{self.config.branch}")
+
+    def contains(self, commit, other):
+        return self.query("merge-base", "--is-ancestor", other, commit)[0] == 0
 
     def query(self, *arguments):
         return system.query(*self.command, *arguments, env=self.env)
@@ -105,45 +127,67 @@ class Repository:
                     ["runuser", "-u", self.config.user, "--", "tar", "-x", "-C", str(directory)], env=self.env)
 
 
-@dataclasses.dataclass
-class Attempt:
-    """Last commit of the followed branch that was dealt with, whatever the outcome.
+def version(tag):
+    """(1, 2, 3) for the tags 1.2.3 and v1.2.3, None for the others, pre-releases included."""
+    found = re.fullmatch(r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag)
+    return tuple(int(part) for part in found.groups()) if found else None
 
-    Automatic updates wait for another commit, so that a refused commit is not
-    tried in a loop and a rollback is not undone.
+
+def newer(tag, mark):
+    """Whether a tag is a version above another. Any version is above no version."""
+    return version(tag) is not None and (not mark or version(tag) > version(mark))
+
+
+@dataclasses.dataclass
+class Followed:
+    """What the automatic updates have already dealt with, whatever the outcome.
+
+    They only deploy a version above "mark", so that a refused version is not
+    tried in a loop, a rollback is not undone and a moved tag changes nothing.
     """
 
-    commit: str = ""
+    mark: str = ""
     error: str = ""
+    # Result of the last search, to fetch the repository only when something changed.
+    seen: str = ""
+    outside: str = ""  # highest version that is not on the branch
 
     @staticmethod
     def path(config):
-        return config.state_dir / "attempt.json"
+        return config.state_dir / "followed.json"
 
     @classmethod
     def load(cls, config):
         text = system.read(cls.path(config))
-        return cls() if text is None else cls(**json.loads(text))
+        found = cls() if text is None else cls(**json.loads(text))
+        if not found.mark:
+            # Nothing deployed from a tag yet: start above the versions that the current release contains.
+            current = Release.load(config).current
+            found.mark = Repository(config).highest(current) if current else ""
+        return found
+
+    def save(self, config):
+        if not newer(self.outside, self.mark):
+            self.outside = ""
+        text = json.dumps(dataclasses.asdict(self)) + "\n"
+        # Compared with the file and not with load(), whose mark may only be deduced from the current release.
+        if self != type(self)() and text != system.read(self.path(config)):
+            system.write(self.path(config), text, 0o600)
 
     @classmethod
-    def record(cls, config, commit="", error=""):
-        if not config.auto_update:
-            return
-        if not commit:
-            code, commit = Repository(config).query("rev-parse", "--verify", "-q", f"refs/heads/{config.branch}")
-            if code:
-                return
-        attempt = cls(commit, error)
-        if attempt != cls.load(config):
-            system.write(cls.path(config), json.dumps(dataclasses.asdict(attempt)) + "\n", 0o600)
+    def record(cls, config, error=""):
+        """After a deployment or before a rollback: wait for a version above all those of the branch."""
+        found = cls.load(config)
+        best = Repository(config).followed()
+        if newer(best, found.mark):
+            found.mark = best
+        found.error = error if config.auto_update else ""
+        found.save(config)
 
 
-def prepare(config, reference, report):
-    """Fetch and build. Return the name of a complete release."""
+def prepare(config, commit, report):
+    """Build a commit that is already fetched. Return the name of a complete release."""
     repository = Repository(config)
-    report(f"fetch {config.repo}")
-    repository.fetch()
-    commit = repository.commit(reference)
     name = commit[:12]
     marker = Release.manifest_path(config, name)
     if marker.exists():

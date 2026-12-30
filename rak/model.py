@@ -140,6 +140,11 @@ class Release:
     trial: bool = False
     # Only during a trial: the one before "previous", so that a refused release takes nothing away.
     older: str = ""
+    # Tag under which each kept release was deployed. Recorded, because a tag can be moved later.
+    versions: dict = field(default_factory=dict)
+
+    def label(self, name):
+        return f"{self.versions[name]} ({name})" if name in self.versions else name
 
     @property
     def kept(self):
@@ -155,6 +160,7 @@ class Release:
         return cls() if text is None else cls(**json.loads(text))
 
     def save(self, config):
+        self.versions = {name: version for name, version in self.versions.items() if name in self.kept}
         system.write(self.path(config), json.dumps(dataclasses.asdict(self)) + "\n")
 
     @staticmethod
