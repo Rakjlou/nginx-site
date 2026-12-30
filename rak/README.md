@@ -2,7 +2,7 @@
 
 Deploys and supervises the apps of one Debian server. `rak` replaces the `nginx-site` script and shares nothing with it.
 
-**Status:** `rak` deploys an app from git, goes back if it fails, and can deploy each new version tag. Never used on a real server yet. Not supported yet: several services on one domain, redirections.
+**Status:** `rak` deploys an app from git, goes back if it fails, and can deploy each new version tag. It runs a first app in production. Not supported yet: several services on one domain, redirections.
 
 ## Principle
 

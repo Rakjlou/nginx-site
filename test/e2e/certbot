@@ -1,8 +1,10 @@
 #!/bin/sh
 # Stand-in for certbot: a self-signed certificate at the real path.
-# "touch /var/lib/certbot-fails" simulates a refused issuance.
+# /var/lib/certbot-fails simulates a refused issuance, with its content as the message.
+# /var/lib/certbot-fails-once does it a single time.
 echo "$*" >> /var/log/fake-certbot.log
-[ ! -e /var/lib/certbot-fails ] || { echo "simulated failure" >&2; exit 1; }
+[ ! -e /var/lib/certbot-fails-once ] || { rm /var/lib/certbot-fails-once; echo "simulated 404" >&2; exit 1; }
+[ ! -e /var/lib/certbot-fails ] || { cat /var/lib/certbot-fails >&2; exit 1; }
 action=$1; name=
 while [ $# -gt 0 ]; do [ "$1" = --cert-name ] && name=$2; shift; done
 dir=/etc/letsencrypt/live/$name

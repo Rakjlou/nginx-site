@@ -328,13 +328,21 @@ def refusals():
     tool("apply", "blog")
     tool("set", "blog", "domain=blog.test")
 
-    # A refused certificate is an error, not a success, and is retried.
-    Path("/var/lib/certbot-fails").touch()
-    tool("create", "three", *base, "--domain", "three.test", code=1)
+    # A refused certificate is an error, not a success. Nothing is asked again when it cannot help.
+    def attempts():
+        return shell("grep -c 'certonly.*three.test' /var/log/fake-certbot.log")
+    Path("/var/lib/certbot-fails").write_text("Certbot failed to authenticate some domains")
+    assert "run: rak apply three" in tool("create", "three", *base, "--domain", "three.test", code=1)
+    assert attempts() == "1"
+    Path("/var/lib/certbot-fails").write_text("simulated 404")
+    tool("apply", "three", code=1)
+    assert attempts() == "3", "another problem deserves one more attempt, not more"
     tool("status", "three", code=1)
     assert serves("|503", app="three", scheme="http")
     Path("/var/lib/certbot-fails").unlink()
+    Path("/var/lib/certbot-fails-once").touch()
     tool("apply")
+    assert attempts() == "5"
     tool("status")
 
     # Two commands never run together.
